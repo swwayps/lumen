@@ -209,21 +209,26 @@ local function gdrive_get(http, token, url)
 end
 
 -- Find a Drive folder id by name under a parent (nil parent = Drive root).
+-- Returns folder_id (or nil if absent) and err on transport/HTTP failures.
 local function gdrive_find_folder(http, token, name, parent_id)
   local q = cloudremote.gdrive_query(name, parent_id)
   local url = "https://www.googleapis.com/drive/v3/files?q=" .. urlencode(q) ..
     "&fields=" .. urlencode("files(id,name,mimeType)") .. "&pageSize=10"
-  local r = gdrive_get(http, token, url)
-  if not r or r.status ~= 200 then return nil end
+  local r, herr = gdrive_get(http, token, url)
+  if not r then return nil, "Google Drive request failed: " .. tostring(herr or "network error") end
+  if r.status ~= 200 then return nil, "Google Drive HTTP " .. tostring(r.status) end
   local ok, j = pcall(json.decode, r.body or "")
-  if not ok or type(j) ~= "table" or not j.files or not j.files[1] then return nil end
-  return j.files[1].id
+  if not ok or type(j) ~= "table" then return nil, "Google Drive invalid response" end
+  if not j.files or not j.files[1] then return nil, nil end
+  return j.files[1].id, nil
 end
 
 local function gdrive_list_app_folders(http, token, account_id)
-  local root = gdrive_find_folder(http, token, "CloudRedirect", nil)
+  local root, rerr = gdrive_find_folder(http, token, "CloudRedirect", nil)
+  if rerr then return nil, rerr end
   if not root then return {} end -- no CloudRedirect folder yet => nothing remote
-  local acct = gdrive_find_folder(http, token, tostring(account_id), root)
+  local acct, aerr = gdrive_find_folder(http, token, tostring(account_id), root)
+  if aerr then return nil, aerr end
   if not acct then return {} end
   local folders, page = {}, nil
   repeat
@@ -231,8 +236,9 @@ local function gdrive_list_app_folders(http, token, account_id)
     local url = "https://www.googleapis.com/drive/v3/files?q=" .. urlencode(q) ..
       "&fields=" .. urlencode("nextPageToken,files(id,name,mimeType)") .. "&pageSize=1000"
     if page then url = url .. "&pageToken=" .. urlencode(page) end
-    local r = gdrive_get(http, token, url)
-    if not r or r.status ~= 200 then break end
+    local r, herr = gdrive_get(http, token, url)
+    if not r then return nil, "Google Drive request failed: " .. tostring(herr or "network error") end
+    if r.status ~= 200 then return nil, "Google Drive HTTP " .. tostring(r.status) end
     local entries, nexttok = cloudremote.parse_drive_folder_entries(r.body)
     for _, entry in ipairs(entries) do folders[#folders + 1] = entry end
     page = nexttok
@@ -245,10 +251,10 @@ local function onedrive_list_app_folders(http, token, account_id)
   local url = "https://graph.microsoft.com/v1.0/me/drive/root:/CloudRedirect/" ..
     tostring(account_id) .. ":/children?$select=name,folder&$top=1000"
   repeat
-    local r = http.get(url, { headers = { ["Authorization"] = "Bearer " .. token }, timeout = 30 })
-    if not r then break end
+    local r, herr = http.get(url, { headers = { ["Authorization"] = "Bearer " .. token }, timeout = 30 })
+    if not r then return nil, "OneDrive request failed: " .. tostring(herr or "network error") end
     if r.status == 404 then return {} end -- account folder absent => nothing remote
-    if r.status ~= 200 then break end
+    if r.status ~= 200 then return nil, "OneDrive HTTP " .. tostring(r.status) end
     local entries, nextlink = cloudremote.parse_onedrive_folder_entries(r.body)
     for _, entry in ipairs(entries) do folders[#folders + 1] = entry end
     url = nextlink
@@ -368,12 +374,13 @@ function cloudremote.list_apps(provider, refresh_token, account_id, local_appids
   local token, terr = get_access_token(http, provider, refresh_token)
   if not token then return nil, terr end
 
-  local folders
+  local folders, ferr
   if provider == "gdrive" then
-    folders = gdrive_list_app_folders(http, token, account_id)
+    folders, ferr = gdrive_list_app_folders(http, token, account_id)
   else
-    folders = onedrive_list_app_folders(http, token, account_id)
+    folders, ferr = onedrive_list_app_folders(http, token, account_id)
   end
+  if not folders then return nil, ferr end
 
   local local_set = local_appid_set(local_appids)
   local apps = {}
@@ -405,12 +412,13 @@ function cloudremote.list_appids(provider, refresh_token, account_id, deps)
   local token, terr = get_access_token(http, provider, refresh_token)
   if not token then return nil, terr end
 
-  local folders
+  local folders, ferr
   if provider == "gdrive" then
-    folders = gdrive_list_app_folders(http, token, account_id)
+    folders, ferr = gdrive_list_app_folders(http, token, account_id)
   else
-    folders = onedrive_list_app_folders(http, token, account_id)
+    folders, ferr = onedrive_list_app_folders(http, token, account_id)
   end
+  if not folders then return nil, ferr end
 
   local appids = {}
   for _, entry in ipairs(numeric_app_folders(folders)) do appids[#appids + 1] = entry.appid end

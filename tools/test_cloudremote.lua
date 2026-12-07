@@ -247,4 +247,34 @@ do
   ok(err ~= nil, "auth failure returns an error")
 end
 
+-- ── HTTP/rate-limit errors propagate instead of looking like an empty cloud ─
+do
+  local fake = {
+    post = function() return { status = 200, body = '{"access_token":"ATOK","expires_in":3599}' } end,
+    get = function() return { status = 403, body = '{"error":{"code":403,"message":"Rate Limit Exceeded"}}' } end,
+  }
+  local apps, err = cr.list_apps("gdrive", "RTgd", 1052518393, {}, { http = fake })
+  eq(apps, nil, "gdrive HTTP 403 returns nil apps instead of empty list")
+  ok(err and err:find("403", 1, true), "gdrive HTTP 403 error surfaces status")
+end
+
+do
+  local fake = {
+    post = function() return { status = 200, body = '{"access_token":"ATOK","expires_in":3599}' } end,
+    get = function() return { status = 200, body = '{"files":[]}' } end,
+  }
+  local apps, err = cr.list_apps("gdrive", "RTgd", 1052518393, {}, { http = fake })
+  ok(apps and #apps == 0 and err == nil, "gdrive HTTP 200 empty files still means empty cloud")
+end
+
+do
+  local fake = {
+    post = function() return { status = 200, body = '{"access_token":"OD","expires_in":3599}' } end,
+    get = function() return { status = 429, body = '{"error":"throttled"}' } end,
+  }
+  local apps, err = cr.list_apps("onedrive", "RTod", 720044628, {}, { http = fake })
+  eq(apps, nil, "onedrive HTTP 429 returns nil apps instead of empty list")
+  ok(err and err:find("429", 1, true), "onedrive HTTP 429 error surfaces status")
+end
+
 print("test_cloudremote: ALL PASS")
