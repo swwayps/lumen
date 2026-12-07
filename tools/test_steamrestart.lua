@@ -74,12 +74,14 @@ end
 do
   local registry = { RestartSteam = function() return "plugin" end }
   local now, starts = 100, 0
+  local session = "40753\nowner 1000 111"
   steamrestart.register(registry, {
     lua_dir = "/runtime/lua",
     exists = function() return true end,
     preflight = function() return true end,
     spawn = function() starts = starts + 1; return true end,
     now = function() return now end,
+    session_id = function() return session end,
   })
   local response = json.decode(registry.RestartSteam())
   assert_true(response.success == true, "native RestartSteam RPC reports success")
@@ -97,6 +99,11 @@ do
   local later = json.decode(registry.RestartSteam())
   assert_true(later.success == true and starts == 2,
     "restart guard expires after the stabilization window")
+  now = 175
+  session = "51234\nowner 2000 222"
+  local after_reboot = json.decode(registry.RestartSteam())
+  assert_true(after_reboot.success == true and starts == 3,
+    "restart guard clears immediately once a new Steam session publishes cef_port")
 end
 
 do

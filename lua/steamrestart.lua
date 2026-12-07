@@ -53,11 +53,34 @@ function steamrestart.restart(deps)
   return false, "could not start restart helper"
 end
 
+local function read_cef_session_id()
+  local home = os.getenv("HOME")
+  if not home or home == "" then return nil end
+  local file = io.open(home .. "/.local/share/Lumen/cef_port", "rb")
+  if not file then return nil end
+  local content = file:read("*a")
+  file:close()
+  if not content or content == "" then return nil end
+  local trimmed = content:gsub("^%s+", ""):gsub("%s+$", "")
+  if trimmed == "" then return nil end
+  return trimmed
+end
+
 function steamrestart.register(registry, deps)
   local now = deps and deps.now or os.time
+  local session_id = deps and deps.session_id or read_cef_session_id
   local restart_guard_until = 0
+  local restart_session_id = nil
   registry.RestartSteam = function()
     local started_at = now()
+    local cur_session = session_id()
+    -- If a new Steam client instance has already booted and published a fresh
+    -- cef_port contract (different owner pid/start), the previous restart is
+    -- finished and should not block a subsequent Save & Restart.
+    if restart_session_id and cur_session and cur_session ~= restart_session_id then
+      restart_guard_until = 0
+      restart_session_id = nil
+    end
     if started_at < restart_guard_until then
       return json.encode({
         success = false,
@@ -65,7 +88,10 @@ function steamrestart.register(registry, deps)
       })
     end
     local ok, err = steamrestart.restart(deps)
-    if ok then restart_guard_until = started_at + 60 end
+    if ok then
+      restart_guard_until = started_at + 60
+      restart_session_id = cur_session
+    end
     local response = { success = ok == true }
     if not ok then response.error = tostring(err) end
     return json.encode(response)
