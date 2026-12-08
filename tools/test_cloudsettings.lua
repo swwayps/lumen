@@ -653,4 +653,63 @@ do
   os.execute("rm -rf '" .. dir .. "'")
 end
 
+-- ── LuaCloud (Supporters only): key decoding, status detection, apply, notice
+do
+  local b64 = require("b64")
+  local raw_token = "lc_" .. (b64.encode("usr_42:AKIA_LC:sec_99"):gsub("+", "-"):gsub("/", "_"):gsub("=", ""))
+  local creds, kerr = cs.parse_luacloud_key(raw_token)
+  ok(creds ~= nil and kerr == nil, "valid lc_ key decodes")
+  eq(creds.endpoint, "https://cloud.lua.tools", "LuaCloud endpoint set")
+  eq(creds.bucket, "luacloud", "LuaCloud bucket set")
+  eq(creds.region, "auto", "LuaCloud region set")
+  eq(creds.key_prefix, "usr_42", "LuaCloud userId mapped to key_prefix")
+  eq(creds.access_key_id, "AKIA_LC", "LuaCloud keyId mapped to access_key_id")
+  eq(creds.secret_access_key, "sec_99", "LuaCloud secret mapped to secret_access_key")
+
+  local bad, berr = cs.parse_luacloud_key("not_a_key")
+  eq(bad, nil, "non-lc_ key rejected")
+  ok(berr ~= nil, "invalid key returns error")
+
+  local dir = "/tmp/lumen_luacloud_test_" .. tostring(os.time())
+  os.execute("rm -rf '" .. dir .. "' && mkdir -p '" .. dir .. "'")
+  local cfgp = dir .. "/config.json"
+  local cli = dir .. "/cloud_redirect_cli"
+  local cf = assert(io.open(cli, "wb")); cf:write("#!/bin/sh\n"); cf:close()
+
+  local probed, restarted = nil, false
+  local applied = json.decode(cs.apply_and_restart(cfgp, {
+    provider = "luacloud",
+    luacloud_key = raw_token,
+    sync_activity = true,
+  }, {
+    probe = function(p) probed = p; return true end,
+    restart = function() restarted = true; return true end,
+  }))
+  eq(applied.success, true, "apply_and_restart accepts luacloud")
+  eq(probed, "s3", "LuaCloud probes via underlying s3 provider")
+  eq(restarted, true, "apply_and_restart triggers restart")
+
+  local raw_cfg = cs.read_config(cfgp)
+  eq(raw_cfg.provider, "s3", "LuaCloud persists as s3 in config.json for the hook")
+
+  local st = json.decode(cs.status(cfgp))
+  eq(st.provider, "luacloud", "status reports luacloud when s3 creds point to cloud.lua.tools")
+  eq(st.authenticated, true, "status marks luacloud authenticated")
+  eq(st.providers.luacloud.settings.has_key, true, "luacloud status indicates key is saved")
+  eq(st.providers.s3.authenticated, false, "generic s3 status stays clean when LuaCloud is configured")
+
+  local remote = json.decode(cs.remote_apps(cfgp, 77, {}, {
+    cli_path = cli,
+    exec = function()
+      return '{"success":true,"app_ids":["250900"],"notice":"Read-only: Supporter expired"}', true
+    end,
+  }))
+  eq(remote.success, true, "remote_apps lists LuaCloud apps via CLI")
+  eq(remote.provider, "luacloud", "remote_apps reports luacloud provider")
+  eq(remote.appids[1], 250900, "remote_apps normalizes LuaCloud app ids")
+  eq(remote.notice, "Read-only: Supporter expired", "remote_apps surfaces LuaCloud notice")
+
+  os.execute("rm -rf '" .. dir .. "'")
+end
+
 print("test_cloudsettings: ALL PASS")

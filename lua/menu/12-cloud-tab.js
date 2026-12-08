@@ -54,7 +54,7 @@
     var providers = status.providers || {};
     var authenticated = {};
     var settings = {};
-    ["local", "folder", "gdrive", "onedrive", "r2", "s3"].forEach(function (name) {
+    ["local", "folder", "gdrive", "onedrive", "r2", "s3", "luacloud"].forEach(function (name) {
       authenticated[name] = !!(providers[name] && providers[name].authenticated);
       settings[name] = cloudClone(providers[name] && providers[name].settings || {});
     });
@@ -73,7 +73,7 @@
       provider: provider,
       sync_activity: !!draft.sync_activity,
       sign_out_provider: draft.sign_out_provider || null,
-      settings: (provider === "folder" || provider === "r2" || provider === "s3")
+      settings: (provider === "folder" || provider === "r2" || provider === "s3" || provider === "luacloud")
         ? draft.settings[provider] || {} : {},
       authenticated: {
         gdrive: !!draft.authenticated.gdrive,
@@ -97,6 +97,8 @@
     if (_cloudDraft.sign_out_provider) request.sign_out_provider = _cloudDraft.sign_out_provider;
     if (provider === "folder") {
       request.sync_folder_path = (_cloudDraft.settings.folder || {}).sync_folder_path || "";
+    } else if (provider === "luacloud") {
+      request.luacloud_key = (_cloudDraft.settings.luacloud || {}).luacloud_key || "";
     } else if (provider === "r2" || provider === "s3") {
       request.credentials = cloudClone(_cloudDraft.settings[provider] || {});
       delete request.credentials.has_secret;
@@ -147,8 +149,10 @@
     save.addEventListener("click", function () {
       if (save.classList.contains("busy")) return;
       var source = _cloudApplied && _cloudApplied.provider || "local";
-      if (source !== "local" && _cloudDraft.provider !== "local" &&
-          source !== _cloudDraft.provider) {
+      var sourceStorage = source === "luacloud" ? "s3" : source;
+      var targetStorage = _cloudDraft.provider === "luacloud" ? "s3" : _cloudDraft.provider;
+      if (sourceStorage !== "local" && targetStorage !== "local" &&
+          sourceStorage !== targetStorage) {
         cloudConfirmMigration(body, S, save, source, _cloudDraft.provider);
       } else {
         cloudApplyDraft(body, S, save, false);
@@ -163,6 +167,7 @@
     return {
       local: S.providerNone, folder: S.providerFolder, gdrive: S.providerGdrive,
       onedrive: S.providerOnedrive, r2: S.providerR2, s3: S.providerS3,
+      luacloud: S.providerLuaCloud,
     }[provider] || provider;
   }
 
@@ -216,6 +221,26 @@
         "/mnt/cloud-saves", false, function (value) { current.sync_folder_path = value; }));
       var hint = document.createElement("div"); hint.className = "lumen-desc";
       hint.textContent = S.folderPathHint; body.appendChild(hint); return;
+    }
+    if (provider === "luacloud") {
+      body.appendChild(cloudTextRow(S.luaCloudKey, current.luacloud_key || "",
+        current.has_key ? S.luaCloudKeyStored : "lc_...", true,
+        function (value) { current.luacloud_key = value; }));
+      var lcHint = document.createElement("div"); lcHint.className = "lumen-desc";
+      var lcText = document.createElement("span"); lcText.textContent = S.luaCloudHint;
+      var lcLink = document.createElement("a");
+      lcLink.href = "https://lua.tools/cloud";
+      lcLink.textContent = "lua.tools/cloud";
+      lcLink.style.color = "#67c1f5";
+      lcLink.style.textDecoration = "underline";
+      lcLink.style.cursor = "pointer";
+      lcLink.addEventListener("click", function (ev) {
+        ev.preventDefault();
+        cloudOpenAuthUrl("https://lua.tools/cloud");
+      });
+      lcHint.appendChild(lcText);
+      lcHint.appendChild(lcLink);
+      body.appendChild(lcHint); return;
     }
     if (provider !== "r2" && provider !== "s3") return;
     if (provider === "r2") {
@@ -291,7 +316,7 @@
     var sel = document.createElement("select");
     [["local", S.providerNone], ["folder", S.providerFolder],
      ["gdrive", S.providerGdrive], ["onedrive", S.providerOnedrive],
-     ["r2", S.providerR2], ["s3", S.providerS3]]
+     ["r2", S.providerR2], ["s3", S.providerS3], ["luacloud", S.providerLuaCloud]]
       .forEach(function (opt) {
         var o = document.createElement("option");
         o.value = opt[0];
@@ -550,6 +575,7 @@
     var nameCache = {};
     var remoteSets = {};       // account id -> { appid: {appid,files,size} }
     var remoteErrors = {};
+    var remoteNotices = {};
     var remotePending = {};
     var remoteRetryTimer = null;
     var currentAccount = null; // selected account id (null = show all)
@@ -561,6 +587,7 @@
       if (id === "onedrive") return "OneDrive";
       if (id === "r2") return "Cloudflare R2";
       if (id === "s3") return "S3";
+      if (id === "luacloud") return "LuaCloud";
       return String(id || "Cloud");
     }
 
@@ -626,6 +653,13 @@
       }
       var resolved = true;
       list.textContent = "";
+      if (currentAccount != null && remoteNotices[currentAccount]) {
+        var noticeEl = document.createElement("div");
+        noticeEl.className = "lumen-note";
+        noticeEl.style.marginBottom = "10px";
+        noticeEl.textContent = S.luaCloudNotice + remoteNotices[currentAccount];
+        list.appendChild(noticeEl);
+      }
       var shown = mergedApps().filter(function (a) {
         // Hide empty local-only entries (an app folder CloudRedirect created but
         // with no actual save data). Anything with saves, or present in the
@@ -686,6 +720,8 @@
           }
           var set = cloudRemoteSet(records);
           delete remoteErrors[account];
+          if (typeof r.notice === "string" && r.notice.trim()) remoteNotices[account] = r.notice.trim();
+          else delete remoteNotices[account];
           remoteSets[account] = set;
           if (typeof fetchAppName === "function") {
             Object.keys(set).forEach(function (rawId) {

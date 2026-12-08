@@ -36,7 +36,7 @@ const okmsg = (m) => console.log("ok   " + m);
   if (src.includes("LumenCloudSetProvider") || src.includes("LumenCloudSetToggle"))
     fail("Cloud draft still writes provider/toggles immediately");
   else okmsg("Cloud provider and activity edits stay in a draft until apply");
-  for (const provider of ["folder", "r2", "s3"]) {
+  for (const provider of ["folder", "r2", "s3", "luacloud"]) {
     if (!src.includes('"' + provider + '"')) fail("missing provider option: " + provider);
   }
   if (!src.includes("saveRestart") || !src.includes("cancelChanges"))

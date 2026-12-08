@@ -308,6 +308,53 @@ local function nonempty(value)
   return type(value) == "string" and value:match("%S") ~= nil
 end
 
+local LUACLOUD_ENDPOINT = "https://cloud.lua.tools"
+
+function cloudsettings.is_luacloud_creds(value)
+  return type(value) == "table" and type(value.endpoint) == "string"
+    and value.endpoint:lower():find("cloud.lua.tools", 1, true) ~= nil
+end
+
+-- Parse a LuaCloud key issued at lua.tools/cloud: "lc_" + base64url("userId:keyId:secret").
+-- Returns an S3 credential table suitable for s3_credentials.json, or nil + error.
+function cloudsettings.parse_luacloud_key(token)
+  if type(token) ~= "string" then return nil, "invalid LuaCloud key" end
+  local trimmed = token:match("^%s*(.-)%s*$")
+  if trimmed:sub(1, 3) ~= "lc_" then return nil, "invalid LuaCloud key" end
+  local body = trimmed:sub(4):gsub("-", "+"):gsub("_", "/")
+  local rem = #body % 4
+  if rem == 1 then return nil, "invalid LuaCloud key" end
+  if rem > 0 then body = body .. string.rep("=", 4 - rem) end
+  local decoded = b64.decode(body)
+  if not decoded or decoded == "" then return nil, "invalid LuaCloud key" end
+  local parts = {}
+  local start = 1
+  while true do
+    local pos = decoded:find(":", start, true)
+    if not pos then
+      parts[#parts + 1] = decoded:sub(start)
+      break
+    end
+    parts[#parts + 1] = decoded:sub(start, pos - 1)
+    start = pos + 1
+  end
+  if #parts ~= 3 or not nonempty(parts[1]) or not nonempty(parts[2]) or not nonempty(parts[3]) then
+    return nil, "invalid LuaCloud key"
+  end
+  return {
+    endpoint = LUACLOUD_ENDPOINT,
+    bucket = "luacloud",
+    region = "auto",
+    key_prefix = parts[1],
+    access_key_id = parts[2],
+    secret_access_key = parts[3],
+    sign_payload = false,
+    allow_insecure_http = false,
+    allow_insecure_tls = false,
+    ca_cert_path = "",
+  }
+end
+
 local function static_credentials_valid(provider, value)
   if type(value) ~= "table" then return false end
   if provider == "r2" then
@@ -347,6 +394,15 @@ local function provider_status(config_path, provider, cfg)
       settings = { sync_folder_path = path or "" },
     }
   end
+  if provider == "luacloud" then
+    local s3_path = token_path_for(config_path, "s3", cfg)
+    local value = read_json_file(s3_path)
+    local is_lc = cloudsettings.is_luacloud_creds(value) and static_credentials_valid("s3", value)
+    return {
+      authenticated = is_lc,
+      settings = { has_key = is_lc },
+    }
+  end
   local path = token_path_for(config_path, provider, cfg)
   if provider == "gdrive" or provider == "onedrive" then
     return {
@@ -355,6 +411,12 @@ local function provider_status(config_path, provider, cfg)
     }
   end
   local value = read_json_file(path)
+  if provider == "s3" and cloudsettings.is_luacloud_creds(value) then
+    return {
+      authenticated = false,
+      settings = sanitized_credentials("s3", {}),
+    }
+  end
   return {
     authenticated = static_credentials_valid(provider, value),
     settings = sanitized_credentials(provider, value),
@@ -371,8 +433,11 @@ function cloudsettings.status(config_path)
   local cfg = cloudsettings.read_config(config_path)
   local provider = cfg.provider or "local"
   local providers = {}
-  for _, name in ipairs({ "local", "folder", "gdrive", "onedrive", "r2", "s3" }) do
+  for _, name in ipairs({ "local", "folder", "gdrive", "onedrive", "r2", "s3", "luacloud" }) do
     providers[name] = provider_status(config_path, name, cfg)
+  end
+  if provider == "s3" and providers.luacloud and providers.luacloud.authenticated == true then
+    provider = "luacloud"
   end
   local authed = providers[provider] and providers[provider].authenticated == true
   return json.encode({
@@ -430,28 +495,30 @@ function cloudsettings.apply_and_restart(config_path, request, deps)
   local provider = request.provider
   local supported = {
     ["local"] = true, folder = true, gdrive = true, onedrive = true,
-    r2 = true, s3 = true,
+    r2 = true, s3 = true, luacloud = true,
   }
   if not supported[provider] then
     return json.encode({ success = false, error = "unknown provider" })
   end
+  -- LuaCloud uses the standard S3 backend pointed at cloud.lua.tools.
+  local storage_provider = (provider == "luacloud") and "s3" or provider
 
   local cfg = cloudsettings.read_config(config_path)
   local source_provider = cfg.provider or "local"
   local snapshots = { { value = read_file_snapshot(config_path), private = false } }
   local final_token
   local staged_token
-  if provider == "gdrive" or provider == "onedrive" then
-    final_token = token_path_for(config_path, provider, cfg)
-    staged_token = staged_tokens[provider]
+  if storage_provider == "gdrive" or storage_provider == "onedrive" then
+    final_token = token_path_for(config_path, storage_provider, cfg)
+    staged_token = staged_tokens[storage_provider]
     if not staged_token and not has_refresh_token(final_token) then
       return json.encode({ success = false, error = "provider not authenticated" })
     end
     snapshots[#snapshots + 1] = {
       value = read_file_snapshot(final_token), private = true,
     }
-  elseif provider == "r2" or provider == "s3" then
-    final_token = token_path_for(config_path, provider, cfg)
+  elseif storage_provider == "r2" or storage_provider == "s3" then
+    final_token = token_path_for(config_path, storage_provider, cfg)
     snapshots[#snapshots + 1] = {
       value = read_file_snapshot(final_token), private = true,
     }
@@ -460,7 +527,8 @@ function cloudsettings.apply_and_restart(config_path, request, deps)
   local sign_out = request.sign_out_provider
   local sign_out_path
   if supported[sign_out] and sign_out ~= "local" and sign_out ~= "folder" then
-    sign_out_path = token_path_for(config_path, sign_out, cfg)
+    local sign_out_storage = (sign_out == "luacloud") and "s3" or sign_out
+    sign_out_path = token_path_for(config_path, sign_out_storage, cfg)
     if sign_out_path ~= final_token then
       snapshots[#snapshots + 1] = {
         value = read_file_snapshot(sign_out_path), private = true,
@@ -486,16 +554,35 @@ function cloudsettings.apply_and_restart(config_path, request, deps)
     end
   end
 
-
-  if provider == "r2" or provider == "s3" then
+  if provider == "luacloud" then
+    local previous = read_json_file(final_token) or {}
+    local credentials, kerr
+    if nonempty(request.luacloud_key) then
+      credentials, kerr = cloudsettings.parse_luacloud_key(request.luacloud_key)
+      if not credentials then
+        rollback()
+        return json.encode({ success = false, error = kerr or "invalid LuaCloud key" })
+      end
+    elseif cloudsettings.is_luacloud_creds(previous) and static_credentials_valid("s3", previous) then
+      credentials = previous
+    else
+      rollback()
+      return json.encode({ success = false, error = "missing LuaCloud key" })
+    end
+    if not cloudsettings.write_token_file(final_token, credentials) then
+      rollback()
+      return json.encode({ success = false, error = "cannot write provider credentials" })
+    end
+  elseif storage_provider == "r2" or storage_provider == "s3" then
     local supplied = type(request.credentials) == "table" and request.credentials or {}
     local previous = read_json_file(final_token) or {}
     local credentials = {}
     for key, value in pairs(supplied) do credentials[key] = value end
-    if not nonempty(credentials.secret_access_key) then
+    if not nonempty(credentials.secret_access_key)
+        and not (storage_provider == "s3" and cloudsettings.is_luacloud_creds(previous)) then
       credentials.secret_access_key = previous.secret_access_key
     end
-    if not static_credentials_valid(provider, credentials) then
+    if not static_credentials_valid(storage_provider, credentials) then
       rollback()
       return json.encode({ success = false, error = "missing provider credentials" })
     end
@@ -503,7 +590,7 @@ function cloudsettings.apply_and_restart(config_path, request, deps)
       rollback()
       return json.encode({ success = false, error = "cannot write provider credentials" })
     end
-  elseif provider == "folder" then
+  elseif storage_provider == "folder" then
     local folder = request.sync_folder_path
     if not nonempty(folder) or folder:sub(1, 1) ~= "/" or folder:find("[%z\n\r]") then
       rollback()
@@ -519,16 +606,16 @@ function cloudsettings.apply_and_restart(config_path, request, deps)
 
   if sign_out_path then os.remove(sign_out_path) end
 
-  cfg.provider = provider
+  cfg.provider = storage_provider
   cfg.stats_sync_enabled = request.sync_activity == true
   cfg.sync_achievements = request.sync_activity == true
   cfg.sync_playtime = request.sync_activity == true
   if final_token then
     if type(cfg.token_paths) ~= "table" then cfg.token_paths = {} end
-    cfg.token_paths[provider] = final_token
+    cfg.token_paths[storage_provider] = final_token
   end
-  if request.migrate == true and source_provider ~= provider and
-      source_provider ~= "local" and provider ~= "local" and
+  if request.migrate == true and source_provider ~= storage_provider and
+      source_provider ~= "local" and storage_provider ~= "local" and
       source_provider ~= "folder" then
     if type(cfg.token_paths) ~= "table" then cfg.token_paths = {} end
     cfg.token_paths[source_provider] = token_path_for(config_path, source_provider,
@@ -540,15 +627,14 @@ function cloudsettings.apply_and_restart(config_path, request, deps)
     return json.encode({ success = false, error = tostring(write_err) })
   end
 
-
-  if provider == "r2" or provider == "s3" then
+  if storage_provider == "r2" or storage_provider == "s3" then
     local probe = deps.probe
     local probe_ok, probe_err
     if type(probe) == "function" then
-      local called, a, b = pcall(probe, provider, config_path)
+      local called, a, b = pcall(probe, storage_provider, config_path)
       probe_ok, probe_err = called and a == true, called and b or a
     else
-      probe_ok, probe_err = cloudsettings.probe_provider(config_path, provider)
+      probe_ok, probe_err = cloudsettings.probe_provider(config_path, storage_provider)
     end
     if not probe_ok then
       rollback()
@@ -556,17 +642,16 @@ function cloudsettings.apply_and_restart(config_path, request, deps)
     end
   end
 
-
-  if request.migrate == true and source_provider ~= provider and
-      source_provider ~= "local" and provider ~= "local" then
+  if request.migrate == true and source_provider ~= storage_provider and
+      source_provider ~= "local" and storage_provider ~= "local" then
     local migrate = deps.migrate
     local migrated, migration_result
     if type(migrate) == "function" then
-      local called, a, b = pcall(migrate, source_provider, provider, config_path)
+      local called, a, b = pcall(migrate, source_provider, storage_provider, config_path)
       migrated, migration_result = called and a == true, called and b or a
     else
       migrated, migration_result = cloudsettings.migrate_providers(
-        config_path, source_provider, provider)
+        config_path, source_provider, storage_provider)
     end
     if not migrated then
       rollback()
@@ -615,18 +700,19 @@ end
 
 function cloudsettings.probe_provider(config_path, provider, deps)
   deps = deps or {}
+  local cli_provider = (provider == "luacloud") and "s3" or provider
   local cli = deps.cli_path or cloudsettings.default_cli_path()
   if not cli or lfs.attributes(cli, "mode") ~= "file" then
     return false, "CloudRedirect CLI not installed"
   end
   local exec = deps.exec or utils.exec
   local out, command_ok = exec(shell_quote(cli) .. " list-remote-app-ids " ..
-    shell_quote(provider) .. " 0 2>/dev/null")
+    shell_quote(cli_provider) .. " 0 2>/dev/null")
   local result = last_json_object(out)
   if not command_ok or type(result) ~= "table" or result.success ~= true then
     return false, type(result) == "table" and result.error or "connection test failed"
   end
-  return true
+  return true, type(result.notice) == "string" and result.notice ~= "" and result.notice or nil
 end
 
 function cloudsettings.migrate_providers(config_path, source, destination, deps)
@@ -1071,16 +1157,58 @@ end
 function cloudsettings.remote_apps(config_path, account, local_appids, deps)
   local cfg = cloudsettings.read_config(config_path)
   local provider = cfg.provider or "local"
+  local display_provider = provider
+  if provider == "s3" then
+    local s3_val = read_json_file(token_path_for(config_path, "s3", cfg))
+    if cloudsettings.is_luacloud_creds(s3_val) then display_provider = "luacloud" end
+  end
+  if provider == "local" then
+    return json.encode({ success = true, appids = json.array({}), apps = json.array({}),
+                         provider = display_provider, reason = "local" })
+  end
+  local acct = math.tointeger(tonumber(account))
+  if not acct then return json.encode({ success = false, error = "bad account" }) end
+  if provider == "folder" then
+    local appids, err = folder_appids(cfg.sync_folder_path, acct)
+    if not appids then
+      return json.encode({ success = false, error = err, provider = display_provider })
+    end
+    local apps = {}
+    for _, id in ipairs(appids) do apps[#apps + 1] = { appid = id } end
+    return json.encode({ success = true, appids = json.array(appids),
+                         apps = json.array(apps), provider = display_provider })
+  end
+  if provider == "r2" or provider == "s3" then
+    local result, err = cli_json("list-remote-app-ids", { provider, tostring(acct) }, deps)
+    if not result then
+      return json.encode({ success = false, error = err, provider = display_provider })
+    end
+    local appids, apps = {}, {}
+    for _, raw in ipairs(type(result.app_ids) == "table" and result.app_ids or {}) do
+      local id = math.tointeger(tonumber(raw))
+      if id and id > 0 then appids[#appids + 1] = id end
+    end
+    table.sort(appids)
+    for _, id in ipairs(appids) do apps[#apps + 1] = { appid = id } end
+    local payload = {
+      success = true,
+      appids = json.array(appids),
+      apps = json.array(apps),
+      provider = display_provider,
+    }
+    if type(result.notice) == "string" and result.notice ~= "" then
+      payload.notice = result.notice
+    end
+    return json.encode(payload)
+  end
   if provider ~= "gdrive" and provider ~= "onedrive" then
     return json.encode({ success = true, appids = json.array({}), apps = json.array({}),
-                         provider = provider, reason = "local" })
+                         provider = display_provider, reason = "local" })
   end
   local rt = read_refresh_token(config_path, provider, cfg)
   if not rt then
     return json.encode({ success = false, reason = "not_authenticated", provider = provider })
   end
-  local acct = math.tointeger(tonumber(account))
-  if not acct then return json.encode({ success = false, error = "bad account" }) end
   local ok, cr = pcall(require, "cloudremote")
   if not ok then return json.encode({ success = false, error = "cloudremote unavailable" }) end
   if type(local_appids) ~= "table" then local_appids = {} end
