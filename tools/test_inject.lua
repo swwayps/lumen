@@ -1188,7 +1188,10 @@ do
     local json = require("json")
     local polyfill = require("polyfill")
     local called = 0
-    s.broadcast_changelog = function() called = called + 1 end
+    s.broadcast_changelog = function()
+      called = called + 1
+      return true, "webview"
+    end
     local conn = injector._new_conn({
       title = "Steam", url = "about:blank?browserType=4",
       webSocketDebuggerUrl = "ws://localhost:8080/devtools/page/cl",
@@ -1393,12 +1396,51 @@ do
       "shell is not opened when the matching browser webview accepts the overlay")
   end
 
-  -- 3) Main window on /browser/ when no webview accepts/fires the overlay ->
-  --    fall back immediately to opening in the Steam shell.
+  -- 3a) Main window on /browser/ while Store webview is still unready (e.g.
+  --     navigating or injecting on startup) -> MUST fail closed as "uncertain"
+  --     and NEVER open behind the Store webview in the Steam shell.
+  do
+    local s = injector.new({ channels = {}, registry = {} })
+    local shared_ws = "ws://localhost:8080/devtools/page/shared-unready"
+    local store_ws = "ws://localhost:8080/devtools/page/store-unready"
+    local shell_ws = "ws://localhost:8080/devtools/page/shell-unready"
+    local shared_sock, shell_sock = fake_sock(), fake_sock()
+    s.conns[shared_ws] = {
+      ws_url = shared_ws, title = "SharedJSContext",
+      url = "https://steamloopback.host/index.html",
+      sock = shared_sock, session = cdp.new_session(),
+    }
+    s.conns[shell_ws] = {
+      ws_url = shell_ws, title = "Steam", url = "about:blank?browserType=4",
+      browser_target = false, injected = true,
+      sock = shell_sock, session = cdp.new_session(),
+    }
+    local targets = {
+      { title = "SharedJSContext", url = "https://steamloopback.host/index.html",
+        webSocketDebuggerUrl = shared_ws },
+      { title = "Welcome to Steam", url = "https://store.steampowered.com/",
+        webSocketDebuggerUrl = store_ws },
+    }
+    local ok, reason = s:_fire_on_top("window.__lumenShowChangelog&&window.__lumenShowChangelog()", {
+      list_targets = function() return targets end,
+      get_port = function() return 8080 end,
+      evaluate = function(_, ws)
+        if ws == shared_ws then
+          return '{"pathname":"/browser/","url":"https://store.steampowered.com/"}'
+        end
+        return "unready"
+      end,
+    })
+    assert_true(ok == false and reason == "uncertain" and #shell_sock.sent == 0,
+      "on /browser/ with an unready Store webview, relay fails closed instead of opening behind Store")
+  end
+
+  -- 3b) Main window on /browser/ when every webview explicitly reports hidden
+  --     (none covering the shell) -> falls back cleanly to Steam shell.
   do
     local s = injector.new({ channels = {}, registry = {} })
     local shared_ws = "ws://localhost:8080/devtools/page/shared-fallback"
-    local store_ws = "ws://localhost:8080/devtools/page/store-unready"
+    local store_ws = "ws://localhost:8080/devtools/page/store-hidden"
     local shell_ws = "ws://localhost:8080/devtools/page/shell-fallback"
     local shared_sock, shell_sock = fake_sock(), fake_sock()
     s.conns[shared_ws] = {
@@ -1424,11 +1466,11 @@ do
         if ws == shared_ws then
           return '{"pathname":"/browser/","url":"https://store.steampowered.com/"}'
         end
-        return "unready"
+        return "hidden"
       end,
     })
     assert_true(ok == true and reason == "shell" and #shell_sock.sent == 1,
-      "on /browser/ when no webview fires, overlay falls back immediately to Steam shell")
+      "on /browser/ when all webviews report hidden, overlay falls back cleanly to Steam shell")
   end
 end
 

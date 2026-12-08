@@ -114,6 +114,12 @@ async function main() {
   ];
   let pollIndex = 0;
 
+  let relayResponses = [
+    { ok: false, target: "uncertain" },
+    { ok: true, target: "webview" },
+  ];
+  let relayIndex = 0;
+
   const window = {};
   const source = [
     "(function(){",
@@ -153,7 +159,9 @@ async function main() {
           return Promise.resolve(JSON.stringify(resp));
         }
         if (fn === "__lumenChangelog") {
-          return Promise.resolve(JSON.stringify({ ok: true }));
+          const resp = relayResponses[Math.min(relayIndex, relayResponses.length - 1)];
+          relayIndex++;
+          return Promise.resolve(JSON.stringify(resp));
         }
         if (fn === "AckPendingChangelog") {
           return Promise.resolve(JSON.stringify({ success: true }));
@@ -163,16 +171,25 @@ async function main() {
     },
   }, { filename: "changelog-ui-test.js" });
 
-  // 1. maybeShowChangelog retries on loading:true, then broadcasts __lumenChangelog.
+  // 1. maybeShowChangelog retries on loading:true, retries when __lumenChangelog
+  //    defers (uncertain Store webview), and stops once __lumenChangelog succeeds.
   window.__clTest.maybeShowChangelog();
   await tick(); await tick();
   if (calls.filter((c) => c.fn === "__lumenChangelog").length !== 0 || scheduledTimers.length !== 1) {
     throw new Error("maybeShowChangelog must retry when loading:true without broadcasting yet");
   }
   scheduledTimers.shift().fn();
-  await tick(); await tick();
-  if (calls.filter((c) => c.fn === "__lumenChangelog").length !== 1) {
-    throw new Error("maybeShowChangelog must broadcast __lumenChangelog once pending:true");
+  await tick(); await tick(); await tick();
+  if (calls.filter((c) => c.fn === "__lumenChangelog").length !== 1 || scheduledTimers.length !== 1) {
+    throw new Error("maybeShowChangelog must retry when __lumenChangelog defers (ok:false)");
+  }
+  if (byClass(body, "lumen-cl-modal").length !== 0) {
+    throw new Error("maybeShowChangelog must NOT mount behind Store when relay defers");
+  }
+  scheduledTimers.shift().fn();
+  await tick(); await tick(); await tick();
+  if (calls.filter((c) => c.fn === "__lumenChangelog").length !== 2 || scheduledTimers.length !== 0) {
+    throw new Error("maybeShowChangelog must stop retrying once __lumenChangelog succeeds");
   }
 
   // 2. window.__lumenShowChangelog() fetches & mounts safely with zero innerHTML.

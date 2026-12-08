@@ -688,21 +688,43 @@
     if (window.__lumenChangelogChecked) return;
     window.__lumenChangelogChecked = true;
     var attempts = 0;
-    var MAX_CL_ATTEMPTS = 10;
+    var MAX_CL_ATTEMPTS = 20;
+    function scheduleRetry() {
+      attempts++;
+      if (attempts < MAX_CL_ATTEMPTS) setTimeout(poll, 1000);
+    }
+    function browserRouteActive() {
+      if (window.__lumenWebviewVisible === true) return true;
+      if (typeof getMainWindowRoute === "function") {
+        var route = getMainWindowRoute();
+        if (route && route.isBrowser === true) return true;
+      }
+      return false;
+    }
     function poll() {
       call("GetPendingChangelog", { json: JSON.stringify({ lang: pickLang() }) })
         .then(function (res) {
           var r = typeof res === "string" ? JSON.parse(res) : res;
           if (!r || r.success === false) return;
           if (r.loading === true) {
-            attempts++;
-            if (attempts < MAX_CL_ATTEMPTS) setTimeout(poll, 1000);
+            scheduleRetry();
             return;
           }
           if (r.pending === true && Array.isArray(r.items) && r.items.length) {
-            call("__lumenChangelog", {}).catch(function () {
-              showChangelogModal(r.items);
-            });
+            call("__lumenChangelog", {})
+              .then(function (relayRes) {
+                var rr = typeof relayRes === "string" ? JSON.parse(relayRes) : relayRes;
+                if (rr && rr.ok === false) {
+                  scheduleRetry();
+                }
+              })
+              .catch(function () {
+                if (!browserRouteActive()) {
+                  showChangelogModal(r.items);
+                } else {
+                  scheduleRetry();
+                }
+              });
           }
         })
         .catch(function () {});

@@ -1176,8 +1176,9 @@ function Conn:_dispatch_binding_req(req)
   elseif req.fn == "__lumenChangelog" then
     -- Show the post-update changelog modal in the on-top context (store/community
     -- web view when composited above the shell, otherwise the main Steam shell).
-    if self.manager then self.manager:broadcast_changelog() end
-    result = '{"ok":true}'
+    local ok, reason = false, "no_manager"
+    if self.manager then ok, reason = self.manager:broadcast_changelog() end
+    result = json.encode({ ok = ok == true, target = reason })
   elseif req.fn == "__lumenSetLaunchOptions" then
     -- Relay: set a game's launch options. SteamClient lives only in
     -- SharedJSContext, not the store web view where the online-fix flow runs.
@@ -2725,7 +2726,7 @@ function State:_fire_on_top(expr, deps)
   local fired, uncertain = injector.fire_visible_webview(
     targets, port, expr, evaluate, route)
   if fired then return true, "webview" end
-  if uncertain and not (type(route) == "table" and route.is_browser == true) then
+  if uncertain then
     log("top-surface relay deferred: " .. uncertain)
     return false, "uncertain"
   end
@@ -2870,7 +2871,7 @@ end
 -- Show the post-update changelog modal in whichever view is on top, mirroring
 -- broadcast_sls_warn so it renders above Store/Community web views too.
 function State:broadcast_changelog()
-  self:_fire_on_top("window.__lumenShowChangelog&&window.__lumenShowChangelog()")
+  return self:_fire_on_top("window.__lumenShowChangelog&&window.__lumenShowChangelog()")
 end
 
 -- tick(): connect to new targets, drain existing ones, drop closed ones.
