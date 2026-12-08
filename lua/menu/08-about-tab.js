@@ -72,7 +72,10 @@
           if (got[c.key]) row.fill(got[c.key]);
           else row.fail();
         });
-        channelCard.fill(data.channel);
+        var betaAvailable = typeof data.betaAvailable === "boolean"
+          ? data.betaAvailable
+          : (data.components || []).some(function (c) { return !!(c && c.betaAvailable); });
+        channelCard.fill(data.channel, betaAvailable);
       })
       .catch(function (e) {
         log("GetAboutVersions", e);
@@ -93,6 +96,43 @@
 
     var channelCard = channelAction(S, saveChannel, loadVersions, previewChannel);
     actions.appendChild(channelCard.el);
+
+    actions.appendChild(actionRow(S.uninstallTitle, S.uninstallDesc, S.uninstallBtn, {
+      btnClass: "danger",
+      onConfirmed: function (btn) {
+        showConfirm({
+          title: S.uninstallConfirmTitle || S.uninstallTitle,
+          body: S.uninstallConfirmBody || S.uninstallDesc,
+          declineText: S.uninstallCancelBtn || "Cancel",
+          confirmText: S.uninstallConfirmBtn || S.uninstallBtn,
+          onConfirm: function () {
+            btn.classList.add("busy");
+            call("UninstallAll", {})
+              .then(function (res) {
+                btn.classList.remove("busy");
+                var r = typeof res === "string" ? JSON.parse(res) : res;
+                if (r && r.launched) {
+                  aboutModal(S.uninstallOpenedTitle, S.uninstallOpenedBody, S.ok);
+                } else if (r && r.command) {
+                  aboutModal(S.uninstallTitle, S.uninstallNoTerm, S.ok);
+                } else {
+                  var msg = r && r.error ? String(r.error) : "";
+                  if (msg.indexOf("No terminal") !== -1) {
+                    aboutModal(S.uninstallTitle, S.uninstallNoTerm, S.ok);
+                  } else {
+                    aboutModal(S.uninstallTitle, S.uninstallFail + msg, S.ok);
+                  }
+                }
+              })
+              .catch(function (e) {
+                btn.classList.remove("busy");
+                log("UninstallAll", e);
+                aboutModal(S.uninstallTitle, S.uninstallFail + (e && e.message ? e.message : e), S.ok);
+              });
+          },
+        });
+      },
+    }));
 
     actions.appendChild(actionRow(S.updateTitle, S.updateDesc, S.updateBtn, {
       onConfirmed: function (btn) {
@@ -248,13 +288,31 @@
     row.appendChild(host);
 
     var current = "stable";
+    var betaAvailable = false;
+    var loaded = false;
     var options = [];
     function sync() {
-      control.setAttribute("data-channel", current);
+      var effective = betaAvailable ? current : "stable";
+      control.setAttribute("data-channel", effective);
+      control.classList[betaAvailable ? "remove" : "add"]("single-only");
+      if (loaded) {
+        desc.textContent = betaAvailable
+          ? S.channelDesc
+          : (S.channelDescStableOnly || S.channelDesc);
+      } else {
+        desc.textContent = S.channelDesc;
+      }
       options.forEach(function (btn) {
-        var active = btn.getAttribute("data-channel") === current;
+        var isBeta = btn.getAttribute("data-channel") === "beta";
+        var active = btn.getAttribute("data-channel") === effective;
         btn.classList[active ? "add" : "remove"]("active");
         btn.setAttribute("aria-pressed", active ? "true" : "false");
+        if (isBeta) {
+          btn.style.display = betaAvailable ? "" : "none";
+          btn.disabled = !betaAvailable;
+        } else {
+          btn.disabled = !betaAvailable;
+        }
       });
     }
     [
@@ -267,7 +325,7 @@
       btn.textContent = opt.label;
       btn.setAttribute("data-channel", opt.value);
       btn.addEventListener("click", function () {
-        if (control.classList.contains("busy") || current === opt.value) return;
+        if (!betaAvailable || control.classList.contains("busy") || current === opt.value) return;
         var previous = current;
         current = opt.value;
         sync();
@@ -295,8 +353,10 @@
 
     return {
       el: row,
-      fill: function (channel) {
-        current = channel === "beta" ? "beta" : "stable";
+      fill: function (channel, hasBeta) {
+        loaded = true;
+        betaAvailable = hasBeta === true;
+        current = (channel === "beta" && betaAvailable) ? "beta" : "stable";
         sync();
       },
       fail: function () {
@@ -334,7 +394,7 @@
     row.appendChild(txt);
 
     var btn = document.createElement("div");
-    btn.className = "lumen-about-btn";
+    btn.className = "lumen-about-btn" + (opts.btnClass ? " " + opts.btnClass : "");
     btn.textContent = btnLabel;
 
     if (opts.confirmLabel) {

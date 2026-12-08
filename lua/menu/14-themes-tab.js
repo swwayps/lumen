@@ -2,7 +2,7 @@
 
   var THEME_S = {
     en: {
-      tab:"Themes", title:"Themes", enable:"Enable themes",
+      tab:"Themes", title:"Themes", experimental:"Experimental", enable:"Enable themes",
       enableDesc:"Themes are completely inactive until you enable this option.",
       js:"Allow theme JavaScript",
       jsDesc:"Allows themes to run JavaScript in the Steam interface. Disabling this option improves security, but some themes may be incomplete or not work correctly.",
@@ -18,7 +18,7 @@
       by:"By "
     },
     "pt-BR": {
-      tab:"Temas", title:"Temas", enable:"Ativar temas",
+      tab:"Temas", title:"Temas", experimental:"Experimental", enable:"Ativar temas",
       enableDesc:"Os temas ficam completamente inativos enquanto esta opção estiver desligada.",
       js:"Permitir JavaScript dos temas",
       jsDesc:"Permite que os temas executem JavaScript na interface da Steam. Desativar esta opção aumenta a segurança, mas alguns temas podem ficar incompletos ou não funcionar corretamente.",

@@ -384,7 +384,14 @@
         restartBtn.style.display = "none";
         clearBtn.style.display = "none";
       } else if (which === "themes") {
-        h.textContent = themeStrings().title;
+        h.textContent = "";
+        var tt = document.createElement("span");
+        tt.textContent = themeStrings().title;
+        var texp = document.createElement("span");
+        texp.className = "lumen-exp";
+        texp.textContent = themeStrings().experimental;
+        h.appendChild(tt);
+        h.appendChild(texp);
         resetBtn.style.display = "none";
         restartBtn.style.display = "none";
         clearBtn.style.display = "none";
@@ -448,6 +455,219 @@
     }
   }
 
+  // ── Post-update changelog modal (strict DOM rendering, zero innerHTML) ──────
+  function appendChangelogInline(parent, text) {
+    var re = /(`[^`]+`|\*\*[^*]+\*\*)/g;
+    var last = 0, m;
+    while ((m = re.exec(text)) !== null) {
+      if (m.index > last) {
+        parent.appendChild(document.createTextNode(text.slice(last, m.index)));
+      }
+      var token = m[0];
+      if (token.charAt(0) === "`") {
+        var code = document.createElement("code");
+        code.textContent = token.slice(1, -1);
+        parent.appendChild(code);
+      } else {
+        var strong = document.createElement("strong");
+        strong.textContent = token.slice(2, -2);
+        parent.appendChild(strong);
+      }
+      last = m.index + token.length;
+    }
+    if (last < text.length) {
+      parent.appendChild(document.createTextNode(text.slice(last)));
+    }
+  }
+
+  function renderChangelogMarkdown(container, text) {
+    var lines = String(text || "").replace(/\r\n?/g, "\n").split("\n");
+    var ul = null;
+    for (var i = 0; i < lines.length; i++) {
+      var trimmed = lines[i].trim();
+      if (!trimmed) {
+        ul = null;
+        continue;
+      }
+      var hMatch = trimmed.match(/^#{1,3}\s+(.*)$/);
+      if (hMatch) {
+        ul = null;
+        var hEl = document.createElement("div");
+        hEl.className = "lumen-cl-h";
+        appendChangelogInline(hEl, hMatch[1]);
+        container.appendChild(hEl);
+        continue;
+      }
+      var liMatch = trimmed.match(/^[-*]\s+(.*)$/);
+      if (liMatch) {
+        if (!ul) {
+          ul = document.createElement("ul");
+          ul.className = "lumen-cl-ul";
+          container.appendChild(ul);
+        }
+        var li = document.createElement("li");
+        appendChangelogInline(li, liMatch[1]);
+        ul.appendChild(li);
+        continue;
+      }
+      ul = null;
+      var p = document.createElement("p");
+      p.className = "lumen-cl-p";
+      appendChangelogInline(p, trimmed);
+      container.appendChild(p);
+    }
+  }
+
+  function mountChangelogModal(items) {
+    if (!Array.isArray(items) || !items.length) return;
+    if (document.getElementById("lumen-changelog-modal")) return;
+    var S = typeof changelogStrings === "function"
+      ? changelogStrings()
+      : { title: "What's new", subtitle: "Your Lumen stack was updated.", dismiss: "Got it", noNotes: "Updated to the latest release." };
+    if (typeof injectStyles === "function") injectStyles();
+    if (typeof applyAdaptivePalette === "function") applyAdaptivePalette();
+
+    var back = document.createElement("div");
+    back.id = "lumen-changelog-modal";
+    back.className = "lumen-modal-back";
+    var card = document.createElement("div");
+    card.className = "lumen-modal lumen-cl-modal";
+    card.setAttribute("role", "dialog");
+    card.setAttribute("aria-modal", "true");
+
+    var title = document.createElement("div");
+    title.className = "mt";
+    title.textContent = S.title;
+    card.appendChild(title);
+
+    if (S.subtitle) {
+      var sub = document.createElement("div");
+      sub.className = "lumen-cl-sub";
+      sub.textContent = S.subtitle;
+      card.appendChild(sub);
+    }
+
+    var body = document.createElement("div");
+    body.className = "lumen-cl-body";
+    body.setAttribute("tabindex", "0");
+
+    for (var i = 0; i < items.length; i++) {
+      var item = items[i] || {};
+      var sec = document.createElement("div");
+      sec.className = "lumen-cl-comp";
+
+      var head = document.createElement("div");
+      head.className = "lumen-cl-comp-head";
+      var name = document.createElement("div");
+      name.className = "lumen-cl-comp-name";
+      name.textContent = item.name || item.key || "";
+      head.appendChild(name);
+
+      var verText = "";
+      if (item.from && item.to && item.from !== item.to) {
+        verText = item.from + " \u2192 " + item.to;
+      } else {
+        verText = item.to || item.from || "";
+      }
+      if (verText) {
+        var ver = document.createElement("span");
+        ver.className = "lumen-cl-ver";
+        ver.textContent = verText;
+        head.appendChild(ver);
+      }
+      sec.appendChild(head);
+
+      var notes = document.createElement("div");
+      notes.className = "lumen-cl-notes";
+      renderChangelogMarkdown(notes, (item.notes && String(item.notes).trim()) || S.noNotes);
+      sec.appendChild(notes);
+      body.appendChild(sec);
+    }
+    card.appendChild(body);
+
+    var row = document.createElement("div");
+    row.className = "mrow";
+    var closed = false;
+    var releaseFocus = null;
+    var onKey = function (e) {
+      if (e.key === "Escape") {
+        if (typeof e.preventDefault === "function") e.preventDefault();
+        dismiss();
+      }
+    };
+    function dismiss() {
+      if (closed) return;
+      closed = true;
+      if (releaseFocus) { try { releaseFocus(); } catch (_) {} releaseFocus = null; }
+      if (typeof document.removeEventListener === "function") {
+        document.removeEventListener("keydown", onKey, true);
+      }
+      if (back.parentNode) back.remove();
+      call("AckPendingChangelog", {}).catch(function () {});
+    }
+
+    var ok = document.createElement("button");
+    ok.type = "button";
+    ok.className = "lumen-mbtn primary focusable";
+    ok.textContent = S.dismiss || "Got it";
+    ok.addEventListener("click", function (e) {
+      if (e && typeof e.stopPropagation === "function") e.stopPropagation();
+      dismiss();
+    });
+    back.addEventListener("click", function (e) { if (e && e.target === back) dismiss(); });
+    row.appendChild(ok);
+    card.appendChild(row);
+    back.appendChild(card);
+    (document.body || document.documentElement).appendChild(back);
+    if (typeof document.addEventListener === "function") {
+      document.addEventListener("keydown", onKey, true);
+    }
+    if (typeof trapModalFocus === "function") {
+      releaseFocus = trapModalFocus(back, dismiss);
+    }
+  }
+
+  function showChangelogModal(items) {
+    if (Array.isArray(items) && items.length) {
+      mountChangelogModal(items);
+      return;
+    }
+    call("GetPendingChangelog", { json: JSON.stringify({ lang: pickLang() }) })
+      .then(function (res) {
+        var r = typeof res === "string" ? JSON.parse(res) : res;
+        if (r && r.pending === true && Array.isArray(r.items) && r.items.length) {
+          mountChangelogModal(r.items);
+        }
+      })
+      .catch(function () {});
+  }
+
+  function maybeShowChangelog() {
+    if (window.__lumenChangelogChecked) return;
+    window.__lumenChangelogChecked = true;
+    var attempts = 0;
+    var MAX_CL_ATTEMPTS = 10;
+    function poll() {
+      call("GetPendingChangelog", { json: JSON.stringify({ lang: pickLang() }) })
+        .then(function (res) {
+          var r = typeof res === "string" ? JSON.parse(res) : res;
+          if (!r || r.success === false) return;
+          if (r.loading === true) {
+            attempts++;
+            if (attempts < MAX_CL_ATTEMPTS) setTimeout(poll, 1000);
+            return;
+          }
+          if (r.pending === true && Array.isArray(r.items) && r.items.length) {
+            call("__lumenChangelog", {}).catch(function () {
+              showChangelogModal(r.items);
+            });
+          }
+        })
+        .catch(function () {});
+    }
+    poll();
+  }
+
   // Exposed so the sidecar (injector State:broadcast_overlay) can open/close the
   // overlay. The injector decides WHICH context renders it: the active store/
   // community web view if one is on top, otherwise the shell window (where the
@@ -455,6 +675,7 @@
   // the shell is told to open only when no web view is covering its content.
   window.__lumenOpenOverlay = openOverlay;
   window.__lumenCloseOverlay = closeOverlay;
+  window.__lumenShowChangelog = showChangelogModal;
   window.__lumenOpenLuaToolsAccount = function () {
     window.__lumenSettingsInitialTab = "account";
     openOverlay();

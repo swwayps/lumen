@@ -1009,6 +1009,7 @@ local CONTROL_BINDINGS = {
   __lumenClose = true,
   __lumenViewVisibility = true,
   __lumenSlsWarn = true,
+  __lumenChangelog = true,
 }
 
 function injector.is_control_binding(fn)
@@ -1046,6 +1047,11 @@ function Conn:_dispatch_binding_req(req)
     -- web view when it's composited above the shell). Triggered from the shell
     -- after the loaded-check; broadcasting picks the visible view.
     if self.manager then self.manager:broadcast_sls_warn() end
+    result = '{"ok":true}'
+  elseif req.fn == "__lumenChangelog" then
+    -- Show the post-update changelog modal in the on-top context (store/community
+    -- web view when composited above the shell, otherwise the main Steam shell).
+    if self.manager then self.manager:broadcast_changelog() end
     result = '{"ok":true}'
   elseif req.fn == "__lumenSetLaunchOptions" then
     -- Relay: set a game's launch options. SteamClient lives only in
@@ -2652,6 +2658,12 @@ end
 -- the shell (otherwise it would be hidden behind it — the store-in-front bug).
 function State:broadcast_sls_warn()
   self:_fire_on_top("window.__lumenShowSlsWarn&&window.__lumenShowSlsWarn()")
+end
+
+-- Show the post-update changelog modal in whichever view is on top, mirroring
+-- broadcast_sls_warn so it renders above Store/Community web views too.
+function State:broadcast_changelog()
+  self:_fire_on_top("window.__lumenShowChangelog&&window.__lumenShowChangelog()")
 end
 
 -- tick(): connect to new targets, drain existing ones, drop closed ones.

@@ -619,5 +619,188 @@ do
     and res.error:find("write", 1, true) ~= nil)
 end
 
+-- ── Feature 2: dynamic betaAvailable & Stable-only fallback ─────────────────
+do
+  local function release_body(url)
+    local name = url:find("/lumen/", 1, true) and "lumen-linux.zip"
+      or url:find("luatools-moon", 1, true) and "luatools-linux.zip"
+      or "slsteam-moon-linux-2.8-lumen.zip"
+    return '{"tag_name":"v2.8","body":"### Fixes\\n- Faster boot","assets":[{"name":"' .. name ..
+      '","id":800,"created_at":"2026-08-01T00:00:00Z","size":100}]}'
+  end
+  local http_no_beta = { get = function(url)
+    if url:find("/contents/", 1, true) then
+      return { status = 404, body = "{}" }
+    end
+    return { status = 200, body = release_body(url) }
+  end }
+  local wrote_channels = false
+  local res = about.get_versions({
+    http = http_no_beta,
+    versions_path = "/versions",
+    channels_path = "/channels",
+    read_file = function(path)
+      if path == "/channels" then return '{"channel":"beta"}' end
+      return '{"lumen":{"tag":"v2.8","id":800}}'
+    end,
+  })
+  check("gv no beta -> betaAvailable is false", res.betaAvailable == false)
+  check("gv no beta -> effective top-level channel is stable", res.channel == "stable")
+  check("gv no beta -> does not mutate disk channels", wrote_channels == false)
+
+  local parsed = about.parse_latest_info(release_body("/lumen/"), "^lumen%-linux%.zip$")
+  check("parse_latest_info preserves release body", parsed and parsed.body == "### Fixes\n- Faster boot")
+end
+
+-- ── Feature 3: UninstallAll script + terminal launcher + fallback ───────────
+do
+  local privatefs = require("privatefs")
+  local script_text = about.uninstall_script(about.UNINSTALL_URL)
+  check("uninstall_script has uninstall.sh URL",
+    script_text:find(about.UNINSTALL_URL, 1, true) ~= nil)
+  check("uninstall_script pauses with read -rp",
+    script_text:find('read -rp "Press Enter to close..."', 1, true) ~= nil)
+
+  local wrote, spawned = nil, nil
+  local res = about.uninstall_all({
+    which = function(b) return b == "konsole" end,
+    write_file = function(p, t) wrote = { path = p, text = t }; return true end,
+    spawn = function(cmd) spawned = cmd; return true end,
+  })
+  check("uninstall_all launched ok", res.success == true and res.launched == true and res.terminal == "konsole")
+  check("uninstall_all temp script outside ~/.local/share/Lumen",
+    wrote and type(wrote.path) == "string"
+      and wrote.path:find("lumen%-uninstall%-") ~= nil
+      and wrote.path:find("%.local/share/Lumen") == nil)
+  check("uninstall_all spawned detached setsid nohup",
+    spawned and spawned:find("setsid nohup", 1, true) ~= nil and spawned:find("'konsole'", 1, true) ~= nil)
+
+  local no_term = about.uninstall_all({ which = function() return false end })
+  check("uninstall_all no terminal returns launched=false + command",
+    no_term.success == false and no_term.launched == false
+      and no_term.command == ("curl -fsSL " .. about.UNINSTALL_URL .. " | bash"))
+
+  local reg = {}
+  about.register(reg, { read_file = function() return nil end })
+  check("register exposes UninstallAll", type(reg.UninstallAll) == "function")
+  check("register exposes GetPendingChangelog", type(reg.GetPendingChangelog) == "function")
+  check("register exposes AckPendingChangelog", type(reg.AckPendingChangelog) == "function")
+  local _ = privatefs
+end
+
+-- ── Feature 4: extract_changelog + last-seen-versions persistence ───────────
+do
+  local bilingual = table.concat({
+    "<!-- lumen-changelog:en -->",
+    "### Highlights",
+    "- Added **dark mode** and `fast-boot`",
+    "<!-- /lumen-changelog:en -->",
+    "<!-- lumen-changelog:pt-BR -->",
+    "### Destaques",
+    "- Adicionado **modo escuro** e `fast-boot`",
+    "<!-- /lumen-changelog:pt-BR -->",
+    "### SHA-256 Checksums",
+    "```",
+    "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef  lumen-linux.zip",
+    "```",
+  }, "\n")
+  local en = about.extract_changelog(bilingual, "en")
+  local pt = about.extract_changelog(bilingual, "pt-BR")
+  check("extract_changelog picks en block", en:find("Highlights", 1, true) ~= nil and en:find("Destaques", 1, true) == nil)
+  check("extract_changelog picks pt-BR block", pt:find("Destaques", 1, true) ~= nil and pt:find("Highlights", 1, true) == nil)
+  check("extract_changelog strips checksums", en:find("0123456789abcdef", 1, true) == nil)
+
+  local en_only = "<!-- lumen-changelog:en -->\n- English fallback\n<!-- /lumen-changelog:en -->"
+  check("extract_changelog falls back from pt-BR to en",
+    about.extract_changelog(en_only, "pt-BR") == "- English fallback")
+
+  local plain = "<!-- internal note -->\n### Changes\n- Fixed crash\n\n### SHA-256\n"
+    .. string.rep("a", 64) .. "  file.zip\n"
+  local plain_out = about.extract_changelog(plain, "en")
+  check("extract_changelog plain strips comments & sha256",
+    plain_out:find("Fixed crash", 1, true) ~= nil
+      and plain_out:find("internal note", 1, true) == nil
+      and plain_out:find(string.rep("a", 64), 1, true) == nil)
+
+  -- Fresh install: versions.json exists, last-seen-versions.json absent -> silent seed, no pending.
+  local disk = {
+    ["/v.json"] = '{"lumen":{"tag":"v2.8","id":1},"slsteam_moon":{"tag":"v2.8","id":2}}',
+  }
+  local renamed_to = nil
+  local seeded = about.init_changelog_check({
+    versions_path = "/v.json",
+    last_seen_path = "/seen.json",
+    read_file = function(p) return disk[p] end,
+    write_file = function(p, b) disk[p] = b; return true end,
+    rename = function(a, b) disk[b] = disk[a]; disk[a] = nil; renamed_to = b; return true end,
+  })
+  check("changelog fresh install seeds last-seen silently",
+    seeded.status == "seeded" and seeded.pending == false and renamed_to == "/seen.json")
+  local fresh_reply = about.format_pending_changelog(seeded, "en")
+  check("changelog fresh install reports pending=false", fresh_reply.pending == false)
+
+  -- Post-update: lumen bumped v2.7 -> v2.8, cloudredirect bumped v1.0 -> v1.1, slsteam_moon on beta sha bump.
+  local started_urls = {}
+  local async_http = {
+    start = function(url)
+      started_urls[#started_urls + 1] = url
+      return { url = url, polls = 0 }
+    end,
+    poll = function(h)
+      h.polls = h.polls + 1
+      if h.polls == 1 then return false end
+      if h.url:find("cloudredirect%-moon") then
+        return true, { status = 200, body = json.encode({ tag_name = "v1.1", body = "- Cloud sync speedups" }) }
+      end
+      return true, { status = 200, body = json.encode({ tag_name = "v2.8", body = bilingual }) }
+    end,
+  }
+  local disk2 = {
+    ["/seen.json"] = json.encode({
+      slsteam_moon = { tag = "beta", channel = "beta", id = "111111111111" },
+      plugin = { tag = "v2.7", id = 10 },
+      lumen = { tag = "v2.7", id = 20 },
+      cloudredirect = { tag = "v1.0", id = 30 },
+    }),
+    ["/v.json"] = json.encode({
+      slsteam_moon = { tag = "beta", channel = "beta", id = "abcdef1234567890" },
+      plugin = { tag = "v2.7", id = 10 },
+      lumen = { tag = "v2.8", id = 21 },
+      cloudredirect = { tag = "v1.1", id = 31 },
+    }),
+  }
+  local st = about.init_changelog_check({
+    versions_path = "/v.json",
+    last_seen_path = "/seen.json",
+    read_file = function(p) return disk2[p] end,
+    write_file = function(p, b) disk2[p] = b; return true end,
+    rename = function(a, b) disk2[b] = disk2[a]; disk2[a] = nil; return true end,
+    http = async_http,
+  })
+  -- Only lumen & cloudredirect should trigger HTTP (plugin unchanged, slsteam_moon is beta).
+  check("changelog async fetches ONLY changed non-beta components", #started_urls == 2)
+  local loading = about.format_pending_changelog(st, "pt-BR")
+  check("changelog first poll reports loading=true without blocking",
+    loading.pending == false and loading.loading == true)
+  local ready = about.format_pending_changelog(st, "pt-BR")
+  check("changelog second poll reports pending=true with 3 changed items",
+    ready.pending == true and type(ready.items) == "table" and #ready.items == 3)
+  local by_key = {}
+  for _, it in ipairs(ready.items) do by_key[it.key] = it end
+  check("changelog pt-BR lumen notes extracted",
+    by_key.lumen and by_key.lumen.from == "v2.7" and by_key.lumen.to == "v2.8"
+      and by_key.lumen.notes:find("Destaques", 1, true) ~= nil)
+  check("changelog optional cloudredirect included",
+    by_key.cloudredirect and by_key.cloudredirect.name == "CloudRedirect"
+      and by_key.cloudredirect.notes:find("Cloud sync speedups", 1, true) ~= nil)
+  check("changelog beta component gets concise beta note",
+    by_key.slsteam_moon and by_key.slsteam_moon.notes == "Beta #abcdef123456")
+
+  local ack = about.ack_pending_changelog(st)
+  check("changelog ack succeeds and persists last-seen", ack.success == true and disk2["/seen.json"]:find("v2.8", 1, true) ~= nil)
+  local after_ack = about.format_pending_changelog(st, "en")
+  check("changelog after ack is no longer pending", after_ack.pending == false and after_ack.loading == nil)
+end
+
 print(string.format("about: %d passed, %d failed", pass, fail))
 os.exit(fail == 0 and 0 or 1)

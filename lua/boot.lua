@@ -225,7 +225,8 @@ require("manifestpins").register(registry)
 -- (from the release tags) and open a terminal for "Update All". In no-plugin
 -- mode the plugin row is dropped and Update All re-runs the installer with
 -- --noplugin so an update never re-adds the plugin.
-require("about").register(registry, { no_plugin = not have_plugin })
+local about = require("about")
+about.register(registry, { no_plugin = not have_plugin })
 
 -- The library-page "Fixes Menu" (menu/10-fixes-menu.js): one context RPC
 -- (install path + name + Proton-effective) so the menu can reuse the existing
@@ -475,6 +476,7 @@ loop.run({
     themes.set_apply_callback(function(cfg) inj:queue_channels(build_channels(cfg, true)) end)
   end,
   on_tick = function(inj, now)
+    about.poll_registered_changelog()
     local plugin_result = plugin_tick:run(now, inj)
     if type(plugin_result) == "table" and plugin_result.success == false then
       io.stderr:write("[lumen] plugin background tick failed: "

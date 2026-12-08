@@ -47,7 +47,8 @@
         beta: "Beta",
         channelSaveFail: "Couldn't save the update channel: ",
         channelTitle: "Update channel",
-        channelDesc: "Use one release channel for slsteam-moon, Lumen and LuaTools.",
+        channelDesc: "Choose between Stable releases and Beta test builds for slsteam-moon, Lumen, and LuaTools.",
+        channelDescStableOnly: "For now, only the Stable channel is available. :)",
         checking: "Checking versions\u2026",
         loadFail: "Couldn't check versions: ",
         updateTitle: "Updates",
@@ -57,7 +58,24 @@
         updateOpenedBody: "A terminal window opened and is running the update. When it finishes, restart Steam to apply the new versions.",
         updateNoTerm: "No terminal emulator was found. Open a terminal and run:\n\ncurl -fsSL https://raw.githubusercontent.com/swwayps/luatools-moon/main/install.sh | bash",
         updateFail: "Couldn't start the update: ",
+        uninstallTitle: "Uninstall",
+        uninstallDesc: "Remove LuaTools, slsteam-moon, and Lumen from this system and restore vanilla Steam.",
+        uninstallBtn: "Uninstall",
+        uninstallConfirmTitle: "Uninstall Lumen?",
+        uninstallConfirmBody: "Steam will close and LuaTools, slsteam-moon, and Lumen will be removed from this system. Your games and saves will not be deleted. Continue?",
+        uninstallConfirmBtn: "Uninstall",
+        uninstallCancelBtn: "Cancel",
+        uninstallOpenedTitle: "Uninstalling",
+        uninstallOpenedBody: "A terminal window opened and is running the uninstaller. Follow any prompts there to finish removing Lumen.",
+        uninstallNoTerm: "No terminal emulator was found. Open a terminal and run:\n\ncurl -fsSL https://raw.githubusercontent.com/swwayps/luatools-moon/main/uninstall.sh | bash",
+        uninstallFail: "Couldn't start the uninstaller: ",
         ok: "OK",
+      },
+      changelog: {
+        title: "What's new",
+        subtitle: "Your Lumen stack was updated.",
+        dismiss: "Got it",
+        noNotes: "Updated to the latest release.",
       },
       gu: {
         tab: "Game Updates",
@@ -451,7 +469,8 @@
         beta: "Beta",
         channelSaveFail: "Não foi possível salvar o canal de atualização: ",
         channelTitle: "Canal de atualização",
-        channelDesc: "Usa um único canal para slsteam-moon, Lumen e LuaTools.",
+        channelDesc: "Escolha entre versões Stable e builds de teste Beta para slsteam-moon, Lumen e LuaTools.",
+        channelDescStableOnly: "No momento, só existe o canal Stable. :)",
         checking: "Verificando versões\u2026",
         loadFail: "Não foi possível verificar as versões: ",
         updateTitle: "Atualizações",
@@ -461,7 +480,24 @@
         updateOpenedBody: "Uma janela de terminal abriu e está rodando a atualização. Quando terminar, reinicie a Steam para aplicar as novas versões.",
         updateNoTerm: "Nenhum terminal foi encontrado. Abra um terminal e rode:\n\ncurl -fsSL https://raw.githubusercontent.com/swwayps/luatools-moon/main/install.sh | bash",
         updateFail: "Não foi possível iniciar a atualização: ",
+        uninstallTitle: "Desinstalar",
+        uninstallDesc: "Remove o LuaTools, o slsteam-moon e o Lumen deste sistema e restaura a Steam original.",
+        uninstallBtn: "Desinstalar",
+        uninstallConfirmTitle: "Desinstalar o Lumen?",
+        uninstallConfirmBody: "A Steam será fechada e o LuaTools, o slsteam-moon e o Lumen serão removidos deste sistema. Seus jogos e saves não serão apagados. Continuar?",
+        uninstallConfirmBtn: "Desinstalar",
+        uninstallCancelBtn: "Cancelar",
+        uninstallOpenedTitle: "Desinstalando",
+        uninstallOpenedBody: "Uma janela de terminal abriu e está rodando o desinstalador. Siga as instruções lá para concluir a remoção do Lumen.",
+        uninstallNoTerm: "Nenhum terminal foi encontrado. Abra um terminal e rode:\n\ncurl -fsSL https://raw.githubusercontent.com/swwayps/luatools-moon/main/uninstall.sh | bash",
+        uninstallFail: "Não foi possível iniciar o desinstalador: ",
         ok: "OK",
+      },
+      changelog: {
+        title: "Novidades da atualização",
+        subtitle: "Os componentes do Lumen foram atualizados.",
+        dismiss: "Entendi",
+        noNotes: "Atualizado para a versão mais recente.",
       },
       gu: {
         tab: "Atualizações de Jogos",
@@ -859,6 +895,11 @@
   function autoFixStrings() {
     var L = I18N[pickLang()];
     return (L && L.autoFix) || I18N.en.autoFix;
+  }
+
+  function changelogStrings() {
+    var L = I18N[pickLang()];
+    return (L && L.changelog) || I18N.en.changelog;
   }
 
   // Debug aids, live-introspectable over CDP like the other window.__lumen*.

@@ -43,15 +43,34 @@ about.COMPONENTS = {
 about.MIRROR_MANIFEST_URL =
   "https://cdn.jsdelivr.net/gh/swwayps/jsdelivr@main/manifest.json"
 
+-- Optional components tracked for post-update changelogs when present in versions.json.
+about.OPTIONAL_COMPONENTS = {
+  cloudredirect = {
+    key = "cloudredirect",
+    name = "CloudRedirect",
+    repo = "swwayps/cloudredirect-moon",
+  },
+}
+
 -- The public one-liner the Update All button runs in a terminal. Raw-branch URL
 -- (not a release asset) so installer fixes go live without a rebuild.
 about.INSTALL_URL =
   "https://raw.githubusercontent.com/swwayps/luatools-moon/main/install.sh"
 
+-- The public one-liner the Uninstall button runs in a terminal.
+about.UNINSTALL_URL =
+  "https://raw.githubusercontent.com/swwayps/luatools-moon/main/uninstall.sh"
+
 -- Where the installer stamps the installed release tags.
 function about.versions_path()
   local home = os.getenv("HOME") or ""
   return home .. "/.local/share/Lumen/versions.json"
+end
+
+-- Snapshot of versions last acknowledged by the post-update changelog modal.
+function about.last_seen_path()
+  local home = os.getenv("HOME") or ""
+  return home .. "/.local/share/Lumen/last-seen-versions.json"
 end
 
 -- Unified update-channel preference. The file keeps the legacy per-component
@@ -318,6 +337,9 @@ function about.parse_latest_info(body, asset_pat)
   local tag = data.tag_name
   if type(tag) ~= "string" or tag == "" then return nil end
   local info = { tag = tag }
+  if type(data.body) == "string" and data.body ~= "" then
+    info.body = data.body
+  end
   local assets = data.assets
   if type(assets) == "table" then
     for _, a in ipairs(assets) do
@@ -373,12 +395,14 @@ function about.get_versions(opts)
   end
 
   local out = {}
+  local any_beta_available = false
   for _, c in ipairs(about.COMPONENTS) do
     if include_plugin or c.key ~= "plugin" then
       local inst = about.installed_entry(installed, c.key)
       local stable_latest = stable_info(c)
       local beta_latest = about.fetch_beta_info(c, http_mod)
       local beta_available = beta_latest ~= nil
+      if beta_available then any_beta_available = true end
       local channel = channels[c.key] == "beta" and beta_available and "beta" or "stable"
       local latest = channel == "beta" and beta_latest or stable_latest
       local stable_state = about.compare_state(inst, stable_latest)
@@ -405,7 +429,8 @@ function about.get_versions(opts)
   end
   return {
     success = true,
-    channel = channels.slsteam_moon,
+    betaAvailable = any_beta_available,
+    channel = (channels.slsteam_moon == "beta" and any_beta_available) and "beta" or "stable",
     components = out,
   }
 end
@@ -646,6 +671,456 @@ function about.update_all(opts)
   return { success = true, terminal = term.bin }
 end
 
+-- ── Uninstall: open the user's terminal running uninstall.sh ─────────────────
+function about.uninstall_script(uninstall_url)
+  local run = "curl -fsSL " .. shq(uninstall_url) .. " | bash"
+  return table.concat({
+    "#!/usr/bin/env bash",
+    "set -u",
+    'echo "Uninstalling LuaTools / slsteam-moon / Lumen…"',
+    "echo",
+    run,
+    "status=$?",
+    "echo",
+    'if [ "$status" -eq 0 ]; then',
+    '  echo "Uninstall complete."',
+    "else",
+    '  echo "Uninstall exited with status $status."',
+    "fi",
+    'read -rp "Press Enter to close..." _',
+    "",
+  }, "\n")
+end
+
+-- uninstall_all(opts) -> table {success, launched[, terminal][, command][, error]}.
+-- Reuses the safe terminal-launcher pattern from update_all: temp script lives
+-- under privatefs.temp_script_path("lumen-uninstall") (outside ~/.local/share/Lumen
+-- so uninstall.sh's pkill cannot terminate the runner) and runs detached.
+function about.uninstall_all(opts)
+  opts = opts or {}
+  local which = opts.which or function(bin)
+    local f = io.popen("command -v " .. shq(bin) .. " 2>/dev/null", "r")
+    if not f then return false end
+    local out = f:read("*a") or ""
+    f:close()
+    return out:gsub("%s+", "") ~= ""
+  end
+  local write_file = opts.write_file or privatefs.write_script
+  local spawn = opts.spawn or function(cmd) return os.execute(cmd) end
+  local command = "curl -fsSL " .. about.UNINSTALL_URL .. " | bash"
+
+  local term = about.detect_terminal(which)
+  if not term then
+    return {
+      success = false,
+      launched = false,
+      command = command,
+      error = "No terminal emulator found. Run the uninstaller manually: " .. command,
+    }
+  end
+
+  local script = opts.tmp_path or privatefs.temp_script_path("lumen-uninstall")
+  if not script then
+    return {
+      success = false,
+      launched = false,
+      command = command,
+      error = "Could not create a private working directory.",
+    }
+  end
+  if not write_file(script, about.uninstall_script(about.UNINSTALL_URL)) then
+    return {
+      success = false,
+      launched = false,
+      command = command,
+      error = "Could not write the uninstall script.",
+    }
+  end
+
+  local argv = about.launch_argv(term, script)
+  spawn(about.build_command(argv))
+  return { success = true, launched = true, terminal = term.bin }
+end
+
+-- ── Post-update changelog helpers ────────────────────────────────────────────
+
+local SHA256_HEX = string.rep("%x", 64)
+local CHANGELOG_MAX_LEN = 2000
+
+local function normalize_changelog_lang(lang)
+  if type(lang) == "string" and lang:lower():find("^pt") then
+    return "pt-BR"
+  end
+  return "en"
+end
+
+local function extract_changelog_block(text, tag)
+  local esc = tag:gsub("%-", "%%-")
+  local open_pat = "<!%-%-%s*lumen%-changelog:" .. esc .. "%s*%-%->"
+  local close_pat = "<!%-%-%s*/lumen%-changelog:" .. esc .. "%s*%-%->"
+  local _, s = text:find(open_pat)
+  if not s then return nil end
+  local e = text:find(close_pat, s + 1)
+  if not e then return nil end
+  return text:sub(s + 1, e - 1)
+end
+
+local function strip_checksum_sections(text)
+  local out = {}
+  local skip_section = false
+  local in_code = false
+  local code_buf = {}
+  local code_has_sha = false
+
+  local function flush_code()
+    if #code_buf > 0 and not code_has_sha then
+      for _, l in ipairs(code_buf) do out[#out + 1] = l end
+    end
+    code_buf = {}
+    code_has_sha = false
+  end
+
+  for line in (text .. "\n"):gmatch("([^\n]*)\n") do
+    local trimmed = line:gsub("^%s+", ""):gsub("%s+$", "")
+    local heading = trimmed:match("^(#+)%s+(.*)$")
+    if heading then
+      if in_code then in_code = false; flush_code() end
+      local htext = trimmed:lower()
+      if htext:find("sha%-?256") or htext:find("checksum") then
+        skip_section = true
+      else
+        skip_section = false
+        out[#out + 1] = line
+      end
+    elseif not skip_section then
+      if trimmed:find("^```") then
+        if in_code then
+          code_buf[#code_buf + 1] = line
+          in_code = false
+          flush_code()
+        else
+          in_code = true
+          code_buf = { line }
+          code_has_sha = false
+        end
+      elseif in_code then
+        if trimmed:find(SHA256_HEX) then code_has_sha = true end
+        code_buf[#code_buf + 1] = line
+      else
+        if not trimmed:find(SHA256_HEX) then
+          out[#out + 1] = line
+        end
+      end
+    end
+  end
+  if in_code then flush_code() end
+  return table.concat(out, "\n")
+end
+
+-- Extract bilingual changelog notes from a GitHub Release body.
+-- Looks for <!-- lumen-changelog:pt-BR -->...<!-- /lumen-changelog:pt-BR -->
+-- and <!-- lumen-changelog:en -->...<!-- /lumen-changelog:en --> blocks,
+-- falling back to en, then to the plain body with HTML comments and SHA-256
+-- checksum blocks stripped and length-capped cleanly.
+function about.extract_changelog(body, lang)
+  if type(body) ~= "string" or body == "" then return "" end
+  local normalized = body:gsub("\r\n", "\n"):gsub("\r", "\n")
+  local target = normalize_changelog_lang(lang)
+  local chosen = extract_changelog_block(normalized, target)
+  if not chosen and target ~= "en" then
+    chosen = extract_changelog_block(normalized, "en")
+  end
+  if not chosen then
+    chosen = normalized
+  end
+  -- Strip HTML comments and SHA-256 checksum blocks.
+  chosen = chosen:gsub("<!%-%-.-%-%->", "")
+  chosen = strip_checksum_sections(chosen)
+  chosen = chosen:gsub("\n\n\n+", "\n\n")
+  chosen = chosen:gsub("^%s+", ""):gsub("%s+$", "")
+  if #chosen > CHANGELOG_MAX_LEN then
+    local cut = chosen:sub(1, CHANGELOG_MAX_LEN)
+    local last_nl = cut:match("^.*()\n")
+    if last_nl and last_nl > 120 then
+      cut = cut:sub(1, last_nl - 1)
+    end
+    chosen = cut:gsub("%s+$", "") .. "…"
+  end
+  return chosen
+end
+
+function about.save_json_atomic(path, data, deps)
+  deps = deps or {}
+  local write_file = deps.write_file or function(p, body)
+    local f = io.open(p, "wb"); if not f then return false end
+    local ok = f:write(body); f:close(); return ok and true or false
+  end
+  local rename = deps.rename or os.rename
+  local remove = deps.remove or os.remove
+  local tmp = path .. ".tmp"
+  local body = json.encode(data)
+  if not write_file(tmp, body) then return false, "could not write " .. tostring(path) end
+  local ok, err = rename(tmp, path)
+  if not ok then
+    pcall(remove, tmp)
+    return false, err or ("could not replace " .. tostring(path))
+  end
+  return true
+end
+
+function about.changelog_components(installed, include_plugin)
+  local list = {}
+  for _, c in ipairs(about.COMPONENTS) do
+    if include_plugin ~= false or c.key ~= "plugin" then
+      list[#list + 1] = c
+    end
+  end
+  if type(installed) == "table" and installed.cloudredirect ~= nil then
+    list[#list + 1] = about.OPTIONAL_COMPONENTS.cloudredirect
+  end
+  return list
+end
+
+function about.diff_installed_versions(last_seen, current, include_plugin)
+  local changes = {}
+  if type(current) ~= "table" then return changes end
+  last_seen = type(last_seen) == "table" and last_seen or {}
+  for _, c in ipairs(about.changelog_components(current, include_plugin)) do
+    local prev = about.installed_entry(last_seen, c.key)
+    local curr = about.installed_entry(current, c.key)
+    local prev_tag = about.norm_tag(prev.tag)
+    local curr_tag = about.norm_tag(curr.tag)
+    local changed = false
+    if curr_tag and prev_tag ~= curr_tag then
+      changed = true
+    elseif curr.id ~= nil and tostring(prev.id or "") ~= tostring(curr.id) then
+      changed = true
+    end
+    if changed then
+      changes[#changes + 1] = {
+        component = c,
+        from = prev.tag or "",
+        to = curr.tag or "",
+        prev = prev,
+        curr = curr,
+      }
+    end
+  end
+  return changes
+end
+
+local function read_raw_file(path, read_file)
+  if read_file then return read_file(path) end
+  local f = io.open(path, "rb")
+  if not f then return nil end
+  local d = f:read("*a")
+  f:close()
+  return d
+end
+
+local function beta_fallback_notes(curr)
+  local asset = about.fmt_asset(curr and curr.id)
+  if asset ~= "" then return "Beta " .. asset end
+  return "Beta"
+end
+
+-- Non-blocking boot changelog probe.
+-- Fresh install (last-seen-versions.json absent): silently seeds from versions.json
+-- and marks no pending changelog.
+-- Post-update (any component tag or beta sha/asset_id changed): starts non-blocking
+-- async HTTP (http.start) for ONLY the changed non-beta components.
+function about.init_changelog_check(opts)
+  opts = opts or {}
+  local versions_path = opts.versions_path or about.versions_path()
+  local last_seen_path = opts.last_seen_path or about.last_seen_path()
+  local include_plugin = opts.include_plugin ~= false
+  local deps = {
+    write_file = opts.write_file,
+    rename = opts.rename,
+    remove = opts.remove,
+  }
+
+  local current_raw = read_raw_file(versions_path, opts.read_file)
+  if type(current_raw) ~= "string" or current_raw == "" then
+    return { status = "idle", pending = false }
+  end
+  local ok_cur, current = pcall(json.decode, current_raw)
+  if not ok_cur or type(current) ~= "table" or next(current) == nil then
+    return { status = "idle", pending = false }
+  end
+
+  local seen_raw = read_raw_file(last_seen_path, opts.read_file)
+  if type(seen_raw) ~= "string" or seen_raw == "" then
+    about.save_json_atomic(last_seen_path, current, deps)
+    return { status = "seeded", pending = false }
+  end
+  local ok_seen, last_seen = pcall(json.decode, seen_raw)
+  if not ok_seen or type(last_seen) ~= "table" then
+    about.save_json_atomic(last_seen_path, current, deps)
+    return { status = "seeded", pending = false }
+  end
+
+  local changes = about.diff_installed_versions(last_seen, current, include_plugin)
+  if #changes == 0 then
+    return { status = "up_to_date", pending = false }
+  end
+
+  local http_mod = opts.http
+  if not http_mod then
+    local ok_http, mod = pcall(require, "http")
+    if ok_http then http_mod = mod end
+  end
+  local can_async = type(http_mod) == "table"
+    and type(http_mod.start) == "function"
+    and type(http_mod.poll) == "function"
+
+  local request_opts = {
+    timeout = 6,
+    max_bytes = 2 * 1024 * 1024,
+    headers = { ["Accept"] = "application/vnd.github+json", ["User-Agent"] = "lumen" },
+  }
+
+  local tasks = {}
+  local any_loading = false
+  for _, ch in ipairs(changes) do
+    local is_beta = (ch.curr and ch.curr.channel == "beta")
+      or about.norm_tag(ch.to) == "beta"
+    local task = {
+      key = ch.component.key,
+      name = ch.component.name,
+      from = ch.from,
+      to = ch.to,
+      is_beta = is_beta,
+      fallback_notes = is_beta and beta_fallback_notes(ch.curr) or "",
+      done = true,
+      handle = nil,
+      response = nil,
+    }
+    if not is_beta and can_async then
+      local ok_s, handle = pcall(http_mod.start, about.api_url(ch.component.repo), request_opts)
+      if ok_s and handle then
+        task.done = false
+        task.handle = handle
+        any_loading = true
+      end
+    end
+    tasks[#tasks + 1] = task
+  end
+
+  local state = {
+    status = any_loading and "loading" or "ready",
+    pending = not any_loading,
+    current_versions = current,
+    last_seen_path = last_seen_path,
+    deps = deps,
+    http = http_mod,
+    tasks = tasks,
+  }
+  if not any_loading then
+    state.items = {}
+    for _, task in ipairs(tasks) do
+      state.items[#state.items + 1] = {
+        key = task.key,
+        name = task.name,
+        from = task.from,
+        to = task.to,
+        raw_body = nil,
+        fallback_notes = task.fallback_notes,
+      }
+    end
+  end
+  return state
+end
+
+function about.poll_changelog_check(state)
+  if type(state) ~= "table" or state.status ~= "loading" then return state end
+  local pending = false
+  for _, task in ipairs(state.tasks or {}) do
+    if not task.done then
+      local ok, done, response = pcall(state.http.poll, task.handle, 0)
+      if not ok then
+        task.done = true
+        task.handle = nil
+      elseif done == true then
+        task.done = true
+        task.response = response
+        task.handle = nil
+      else
+        pending = true
+      end
+    end
+  end
+  if pending then return state end
+
+  local items = {}
+  for _, task in ipairs(state.tasks or {}) do
+    local raw_body = nil
+    if task.response and task.response.status == 200 and type(task.response.body) == "string" then
+      local ok, data = pcall(json.decode, task.response.body)
+      if ok and type(data) == "table" and type(data.body) == "string" and data.body ~= "" then
+        raw_body = data.body
+      end
+    end
+    items[#items + 1] = {
+      key = task.key,
+      name = task.name,
+      from = task.from,
+      to = task.to,
+      raw_body = raw_body,
+      fallback_notes = task.fallback_notes,
+    }
+  end
+  state.items = items
+  state.status = "ready"
+  state.pending = #items > 0
+  return state
+end
+
+function about.format_pending_changelog(state, lang)
+  if type(state) ~= "table" then
+    return { success = true, pending = false }
+  end
+  if state.status == "loading" then
+    about.poll_changelog_check(state)
+  end
+  if state.status == "loading" then
+    return { success = true, pending = false, loading = true }
+  end
+  if state.status ~= "ready" or not state.pending or not state.items or #state.items == 0 then
+    return { success = true, pending = false }
+  end
+  local items = {}
+  for _, item in ipairs(state.items) do
+    local notes = item.raw_body and about.extract_changelog(item.raw_body, lang) or ""
+    if notes == "" then notes = item.fallback_notes or "" end
+    items[#items + 1] = {
+      key = item.key,
+      name = item.name,
+      from = item.from,
+      to = item.to,
+      notes = notes,
+    }
+  end
+  return {
+    success = true,
+    pending = true,
+    items = items,
+  }
+end
+
+function about.ack_pending_changelog(state)
+  if type(state) ~= "table" then return { success = true } end
+  local ok = true
+  local err = nil
+  if state.current_versions and state.last_seen_path then
+    ok, err = about.save_json_atomic(state.last_seen_path, state.current_versions, state.deps)
+  end
+  state.status = "acked"
+  state.pending = false
+  state.items = nil
+  return { success = ok and true or false, error = err }
+end
+
 -- Deterministic installer argv for the unified channel. The installer still
 -- receives one flag per component for compatibility and independently falls
 -- back to Stable when a component has no Beta artifact. --noplugin removes the
@@ -665,15 +1140,35 @@ function about.channel_flags(channels, no_plugin)
   return flags
 end
 
--- register(registry[, opts]): install GetAboutVersions / UpdateAll, wrapping the
--- table-returning core in JSON encoding (the dispatch contract). opts.no_plugin
--- (a --noplugin install) drops the LuaTools plugin from the version list and
--- forwards --noplugin to the Update All installer run.
+local g_active_changelog_state = nil
+
+function about.poll_registered_changelog()
+  if g_active_changelog_state and g_active_changelog_state.status == "loading" then
+    about.poll_changelog_check(g_active_changelog_state)
+  end
+end
+
+-- register(registry[, opts]): install GetAboutVersions / UpdateAll / UninstallAll /
+-- GetPendingChangelog / AckPendingChangelog, wrapping the table-returning core in
+-- JSON encoding (the dispatch contract). opts.no_plugin (a --noplugin install)
+-- drops the LuaTools plugin from the version list and forwards --noplugin to the
+-- Update All installer run.
 function about.register(registry, opts)
   opts = opts or {}
   local no_plugin = opts.no_plugin and true or false
   local channel_path = opts.channels_path or about.channels_path()
   local update_probe, update_result, update_checked_at
+  local changelog_state = about.init_changelog_check({
+    include_plugin = not no_plugin,
+    versions_path = opts.versions_path,
+    last_seen_path = opts.last_seen_path,
+    read_file = opts.read_file,
+    write_file = opts.changelog_deps and opts.changelog_deps.write_file,
+    rename = opts.changelog_deps and opts.changelog_deps.rename,
+    remove = opts.changelog_deps and opts.changelog_deps.remove,
+    http = opts.http,
+  })
+  g_active_changelog_state = changelog_state
   -- GetAboutVersions runs on EVERY settings-window open (the tab preloads it),
   -- and get_versions makes synchronous release-API calls that block the single
   -- injector thread while they run. Uncached, each open re-fetched and every
@@ -750,6 +1245,22 @@ function about.register(registry, opts)
     return json.encode(about.update_all({
       flags = about.channel_flags(channels, no_plugin),
     }))
+  end
+  registry.UninstallAll = function()
+    return json.encode(about.uninstall_all(opts.uninstall_opts))
+  end
+  registry.GetPendingChangelog = function(raw)
+    local lang = "en"
+    if type(raw) == "string" and raw ~= "" then
+      local ok_decode, req = pcall(json.decode, raw)
+      if ok_decode and type(req) == "table" and type(req.lang) == "string" then
+        lang = req.lang
+      end
+    end
+    return json.encode(about.format_pending_changelog(changelog_state, lang))
+  end
+  registry.AckPendingChangelog = function()
+    return json.encode(about.ack_pending_changelog(changelog_state))
   end
   return registry
 end

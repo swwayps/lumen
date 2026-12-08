@@ -1074,6 +1074,49 @@ do
         and #sent == 0,
       "executionContextsCleared marks uninjected and clears visibility without redundant domain resets")
   end
+
+  -- __lumenChangelog is a prioritized control binding and State:broadcast_changelog
+  -- relays window.__lumenShowChangelog through _fire_on_top.
+  do
+    assert_true(injector.is_control_binding("__lumenChangelog") == true,
+      "__lumenChangelog is registered as a control binding")
+    local s = injector.new({ channels = {}, registry = {} })
+    local fired_expr = nil
+    s._fire_on_top = function(_, expr)
+      fired_expr = expr
+      return true, "webview"
+    end
+    s:broadcast_changelog()
+    assert_true(fired_expr == "window.__lumenShowChangelog&&window.__lumenShowChangelog()",
+      "broadcast_changelog routes __lumenShowChangelog through _fire_on_top")
+
+    local wsframe = require("wsframe")
+    local json = require("json")
+    local polyfill = require("polyfill")
+    local called = 0
+    s.broadcast_changelog = function() called = called + 1 end
+    local conn = injector._new_conn({
+      title = "Steam", url = "about:blank?browserType=4",
+      webSocketDebuggerUrl = "ws://localhost:8080/devtools/page/cl",
+    }, {}, {}, s, false, false, false)
+    local payload = json.encode({ id = 9, fn = "__lumenChangelog", args = {}, [polyfill.TOKEN_FIELD] = conn.token })
+    local incoming = wsframe.encode_text(json.encode({
+      method = "Runtime.bindingCalled",
+      params = { name = "__lumenSend", payload = payload },
+    }))
+    conn.sock = {
+      settimeout = function() end,
+      send = function(_, data) return #data end,
+      receive = function()
+        local out = incoming; incoming = ""
+        if out == "" then return nil, "timeout", "" end
+        return nil, "timeout", out
+      end,
+    }
+    conn.session = cdp.new_session()
+    assert_true(conn:drain() == true and called == 1,
+      "__lumenChangelog control binding invokes manager:broadcast_changelog")
+  end
 end
 
 print("test_inject: ALL PASS")

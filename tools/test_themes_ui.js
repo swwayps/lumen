@@ -76,6 +76,14 @@ function findByClass(root, name) {
       !/mkTab\(themeStrings\(\)\.tab,\s*THEMES_SVG\)/.test(overlaySource)) {
     throw new Error("FAIL: Themes must use its own theme icon instead of the slsteam-moon icon");
   }
+  if (!stylesSource.includes("border:1px solid rgba(200,155,242,.28);")) {
+    throw new Error("FAIL: .lumen-exp badge must include border for contrast on light adaptive themes");
+  }
+  if (!overlaySource.includes('which === "themes"') ||
+      !overlaySource.includes('texp.className = "lumen-exp"') ||
+      !overlaySource.includes("themeStrings().experimental")) {
+    throw new Error("FAIL: Themes tab header must render Experimental badge (.lumen-exp) next to title");
+  }
 
   const source = fs.readFileSync("lua/menu/14-themes-tab.js", "utf8");
   const calls = [];
@@ -247,7 +255,7 @@ function findByClass(root, name) {
   const ptBody = new El("div");
   context.renderThemes(ptBody);
   await new Promise((resolve) => setImmediate(resolve));
-  if (context.themeStrings().tab !== "Temas" || !findByText(ptBody, "Buscar tema")) {
+  if (context.themeStrings().tab !== "Temas" || context.themeStrings().experimental !== "Experimental" || !findByText(ptBody, "Buscar tema")) {
     throw new Error("FAIL: pt-BR locale must resolve Portuguese theme strings");
   }
   if (!findByText(ptBody, "Por SaiyajinK")) {

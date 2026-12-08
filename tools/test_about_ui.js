@@ -74,6 +74,14 @@ async function main() {
       || !styles.includes("flex:1 1 50%;height:100%;min-width:0;")) {
     throw new Error("Global selector must use a balanced, full-height segmented control");
   }
+  if (!styles.includes(".lumen-channel.single-only::before")
+      || !styles.includes("width:calc(100% - 8px);transform:none;")) {
+    throw new Error("Stable-only channel selector must stretch pill to full width");
+  }
+  if (!styles.includes(".lumen-about-btn.danger{background:#c93b3b;border-color:#c93b3b;color:#fff;}")
+      || !styles.includes("min-width:103px;width:auto;")) {
+    throw new Error("About buttons must support flexible width and WCAG AA danger variant");
+  }
   const calls = [];
   const saveResolvers = [];
   let versionLoads = 0;
@@ -104,6 +112,8 @@ async function main() {
     body: new El("body"), documentElement: new El("html"),
     createElement: (tag) => new El(tag),
   };
+  let confirmCalls = [];
+  let uninstallReply = { success: true, launched: true, terminal: "kitty" };
   const window = {
     __call(fn, args) {
       calls.push({ fn, args });
@@ -111,6 +121,7 @@ async function main() {
         versionLoads += 1;
         return Promise.resolve(JSON.stringify({
           success: true,
+          betaAvailable: true,
           channel: serverChannel,
           components: componentsFor(serverChannel),
         }));
@@ -125,16 +136,27 @@ async function main() {
         });
       }
       if (fn === "UpdateAll") return Promise.resolve(JSON.stringify({ success: true }));
+      if (fn === "UninstallAll") return Promise.resolve(JSON.stringify(uninstallReply));
       return Promise.reject(new Error("unexpected RPC " + fn));
+    },
+    __showConfirm(opts) {
+      confirmCalls.push(opts);
     },
   };
   const I18N = { en: { about: {
     intro: "versions", installed: "installed", latest: "latest", unknown: "unknown",
     upToDate: "up to date", updateAvailable: "update available", stable: "Stable",
     beta: "Beta", channelSaveFail: "Could not save channel: ", updateTitle: "Updates",
-    channelTitle: "Update channel", channelDesc: "Use one channel for every component.",
+    channelTitle: "Update channel", channelDesc: "Choose between Stable releases and Beta test builds for slsteam-moon, Lumen, and LuaTools.",
+    channelDescStableOnly: "For now, only the Stable channel is available. :)",
     updateDesc: "Update components", updateBtn: "Update All", updateOpenedTitle: "Updating",
-    updateOpenedBody: "Opened", updateNoTerm: "No terminal", updateFail: "Failed: ", ok: "OK",
+    updateOpenedBody: "Opened", updateNoTerm: "No terminal", updateFail: "Failed: ",
+    uninstallTitle: "Uninstall", uninstallDesc: "Remove Lumen", uninstallBtn: "Uninstall",
+    uninstallConfirmTitle: "Uninstall Lumen?", uninstallConfirmBody: "Steam will close.",
+    uninstallConfirmBtn: "Uninstall", uninstallCancelBtn: "Cancel",
+    uninstallOpenedTitle: "Uninstalling", uninstallOpenedBody: "Terminal opened",
+    uninstallNoTerm: "No terminal found. Run uninstall.sh", uninstallFail: "Uninstall failed: ",
+    ok: "OK",
   } } };
 
   const source = [
@@ -142,6 +164,7 @@ async function main() {
     "var I18N = " + JSON.stringify(I18N) + ";",
     "function pickLang(){return 'en';}",
     "function log(){}",
+    "function showConfirm(opts){return window.__showConfirm(opts);}",
     "function call(fn,args){return window.__call(fn,args||{});}",
     fragment,
     "window.__aboutTest={renderAbout:renderAbout};",
@@ -170,10 +193,11 @@ async function main() {
   }
 
   const cards = byClass(body, "lumen-about-act");
-  if (cards.length !== 2
+  if (cards.length !== 3
       || !cards[0].textContent.includes("Update channel")
-      || !cards[1].textContent.includes("Updates")) {
-    throw new Error("Global channel card must render immediately above Updates");
+      || !cards[1].textContent.includes("Uninstall")
+      || !cards[2].textContent.includes("Updates")) {
+    throw new Error("About actions must render Update channel, Uninstall, and Updates in order");
   }
 
   const selectors = byClass(body, "lumen-channel").filter(
@@ -218,7 +242,7 @@ async function main() {
     throw new Error("choosing Beta must persist one global channel");
   }
 
-  const update = byClass(body, "lumen-about-btn")[0];
+  const update = byClass(cards[2], "lumen-about-btn")[0];
   update.click();
   await tick();
   if (calls.some((c) => c.fn === "UpdateAll")) {
@@ -256,6 +280,103 @@ async function main() {
   }
   saveResolvers[1]();
   await tick(); await tick();
+
+  // Feature 3: Red Uninstall card -> confirm modal -> UninstallAll + fallback modal.
+  const uninstallBtn = byClass(cards[1], "lumen-about-btn")[0];
+  if (!uninstallBtn || !uninstallBtn.classList.contains("danger")) {
+    throw new Error("Uninstall button must use the red danger variant");
+  }
+  uninstallBtn.click();
+  if (confirmCalls.length !== 1 || calls.some((c) => c.fn === "UninstallAll")) {
+    throw new Error("Clicking Uninstall must open showConfirm before calling UninstallAll");
+  }
+  document.body.childNodes = [];
+  confirmCalls[0].onConfirm();
+  await tick(); await tick();
+  if (!calls.some((c) => c.fn === "UninstallAll")) {
+    throw new Error("Confirming Uninstall must call UninstallAll");
+  }
+  if (!document.body.textContent.includes("Terminal opened")) {
+    throw new Error("Launched UninstallAll must show opened terminal modal");
+  }
+
+  // Fallback modal when no terminal emulator is found (launched: false, command: ...).
+  document.body.childNodes = [];
+  uninstallReply = { success: false, launched: false, command: "curl -fsSL https://raw.githubusercontent.com/swwayps/luatools-moon/main/uninstall.sh | bash" };
+  uninstallBtn.click();
+  confirmCalls[confirmCalls.length - 1].onConfirm();
+  await tick(); await tick();
+  if (!document.body.textContent.includes("uninstall.sh")) {
+    throw new Error("UninstallAll fallback without terminal must display manual command modal");
+  }
+
+  // Feature 2: Stable-only selector when betaAvailable === false (pt-BR).
+  {
+    const i18nSource = fs.readFileSync(
+      path.join(__dirname, "..", "lua", "menu", "02-i18n.js"), "utf8");
+    const ptCalls = [];
+    const ptBody = new El("div");
+    const ptDoc = {
+      body: new El("body"), documentElement: new El("html"),
+      createElement: (tag) => new El(tag),
+    };
+    const ptWin = {
+      __call(fn, args) {
+        ptCalls.push({ fn, args });
+        if (fn === "GetAboutVersions") {
+          return Promise.resolve(JSON.stringify({
+            success: true,
+            betaAvailable: false,
+            channel: "stable",
+            components: [
+              { key: "slsteam_moon", name: "slsteam-moon", installed: "v2.8", latest: "v2.8", state: "current", channel: "stable", betaAvailable: false },
+              { key: "plugin", name: "LuaTools plugin", installed: "v2.8", latest: "v2.8", state: "current", channel: "stable", betaAvailable: false },
+              { key: "lumen", name: "Lumen", installed: "v2.8", latest: "v2.8", state: "current", channel: "stable", betaAvailable: false },
+            ],
+          }));
+        }
+        return Promise.resolve(JSON.stringify({ success: true }));
+      },
+    };
+    const ptSource = [
+      "(function(){",
+      "var navigator = { language: 'pt-BR' };",
+      i18nSource,
+      "function log(){}",
+      "function showConfirm(){}",
+      "function call(fn,args){return window.__call(fn,args||{});}",
+      fragment,
+      "window.__aboutTest={renderAbout:renderAbout};",
+      "})();",
+    ].join("\n");
+    vm.runInNewContext(ptSource, {
+      window: ptWin, document: ptDoc, console, Promise, JSON,
+      setTimeout, clearTimeout,
+    }, { filename: "about-pt-br.js" });
+    ptWin.__aboutTest.renderAbout(ptBody);
+    // Before GetAboutVersions resolves, selector starts in single-only (no Beta flash).
+    const preSel = byClass(ptBody, "lumen-channel").filter((el) => !el.classList.contains("single"))[0];
+    if (!preSel || !preSel.classList.contains("single-only")) {
+      throw new Error("Channel selector must start in single-only state to prevent Beta flash");
+    }
+    await tick(); await tick();
+    const sel = byClass(ptBody, "lumen-channel").filter((el) => !el.classList.contains("single"))[0];
+    const opts = buttons(sel);
+    if (!sel.classList.contains("single-only")
+        || opts[1].style.display !== "none"
+        || !opts[0].disabled || !opts[1].disabled) {
+      throw new Error("Stable-only selector must set .single-only, hide Beta, and disable buttons");
+    }
+    if (!ptBody.textContent.includes("No momento, só existe o canal Stable. :)")) {
+      throw new Error("Stable-only selector must display exact pt-BR copy");
+    }
+    opts[0].click();
+    opts[1].click();
+    await tick();
+    if (ptCalls.some((c) => c.fn === "SetAboutChannel")) {
+      throw new Error("Stable-only selector must not invoke SetAboutChannel on click");
+    }
+  }
 
   console.log("test_about_ui: ok");
 }
