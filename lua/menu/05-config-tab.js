@@ -249,7 +249,36 @@
     lbl.textContent = P.hubcapLabel || "Hubcap API Key";
     var d = document.createElement("div");
     d.className = "lumen-desc";
-    d.textContent = P.hubcapDesc || "API key for Sadie (Hubcap) downloads. Synced with LuaTools settings.";
+    var descText = P.hubcapDesc || "Get a key at hubcapmanifest.com";
+    var hostToken = "hubcapmanifest.com";
+    var hostIdx = descText.indexOf(hostToken);
+    if (hostIdx !== -1) {
+      var beforeText = descText.slice(0, hostIdx);
+      var afterText = descText.slice(hostIdx + hostToken.length);
+      if (beforeText) {
+        var beforeSpan = document.createElement("span");
+        beforeSpan.textContent = beforeText;
+        d.appendChild(beforeSpan);
+      }
+      var link = document.createElement("a");
+      link.className = "lumen-hubcap-link";
+      link.href = "https://hubcapmanifest.com";
+      link.target = "_blank";
+      link.rel = "noopener noreferrer";
+      link.textContent = hostToken;
+      link.addEventListener("click", function (e) {
+        if (e && typeof e.preventDefault === "function") e.preventDefault();
+        call("__lumenOpenExternalUrl", { url: "https://hubcapmanifest.com" }).catch(function () {});
+      });
+      d.appendChild(link);
+      if (afterText) {
+        var afterSpan = document.createElement("span");
+        afterSpan.textContent = afterText;
+        d.appendChild(afterSpan);
+      }
+    } else {
+      d.textContent = descText;
+    }
     wrap.appendChild(lbl);
     wrap.appendChild(d);
     row.appendChild(wrap);

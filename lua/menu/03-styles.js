@@ -1159,6 +1159,9 @@
       "@media (prefers-reduced-motion:reduce){.lumen-skel{animation:none;opacity:.6;}}",
       // ── Hubcap API Key (slsteam-moon -> Plugin section) ────────────────────
       ".lumen-hubcap-row{flex-wrap:wrap;}",
+      ".lumen-hubcap-link{color:var(--lumen-theme-accent,#66c0f4);text-decoration:none;cursor:pointer;}",
+      ".lumen-hubcap-link:hover{text-decoration:underline;}",
+      ".lumen-hubcap-link:focus-visible{outline:2px solid var(--lumen-theme-accent,#66c0f4);outline-offset:1px;border-radius:2px;}",
       ".lumen-hubcap-ctrl{display:flex;flex-direction:column;align-items:flex-end;gap:6px;max-width:100%;}",
       ".lumen-hubcap-loading{display:inline-flex;align-items:center;gap:8px;min-height:32px;color:var(--lumen-theme-muted,#8f98a0);font-size:12px;}",
       ".lumen-hubcap-loading .lumen-spin{width:13px;height:13px;border-color:var(--lumen-theme-border,rgba(255,255,255,.18));border-top-color:var(--lumen-theme-accent,#1a9fff);}",
