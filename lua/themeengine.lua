@@ -54,15 +54,25 @@ local function read(path, binary)
   local s = f:read("*a"); f:close(); return s
 end
 
+local function safe_read(root, rel, binary)
+  local full, norm = themes.safe_asset_path(root, rel)
+  if not full then return nil, nil end
+  return read(full, binary), norm
+end
+
 local function dirname(path) return path:match("^(.*)/[^/]*$") or "" end
 
 local function normalize(base, rel)
+  if type(rel) ~= "string" then return nil end
+  rel = rel:gsub("\\", "/")
   if rel:match("^[%a][%w+.-]*:") or rel:sub(1, 2) == "//" or rel:sub(1, 1) == "#" then return nil end
+  local joined = rel:sub(1, 1) == "/" and rel:sub(2) or (base .. "/" .. rel)
   local parts = {}
-  for p in (base .. "/" .. rel):gmatch("[^/]+") do
+  for p in joined:gmatch("[^/]+") do
     if p == ".." then if #parts == 0 then return nil end; parts[#parts] = nil
     elseif p ~= "." and p ~= "" then parts[#parts+1] = p end
   end
+  if #parts == 0 then return nil end
   return table.concat(parts, "/")
 end
 
@@ -160,8 +170,9 @@ local function is_safe_css_value(v)
 end
 
 local function add_asset(out, seen, root, kind, path, affects)
-  if type(path) ~= "string" or not themes.validate_rel(path) then return end
-  local key = kind .. "\0" .. path
+  local full, norm = themes.safe_asset_path(root, path)
+  if not full then return end
+  local key = kind .. "\0" .. norm
   if seen[key] then
     local asset, have = seen[key], {}
     for _, match in ipairs(asset.affects or {}) do have[match] = true end
@@ -170,8 +181,8 @@ local function add_asset(out, seen, root, kind, path, affects)
     end
     return asset
   end
-  if not read(root .. "/" .. path, true) then return end
-  local asset = { kind=kind, path=path, affects=affects or { ".*" } }
+  if not read(full, true) then return end
+  local asset = { kind=kind, path=norm, affects=affects or { ".*" } }
   seen[key] = asset
   out[#out+1] = asset
   return asset
@@ -234,8 +245,8 @@ end
 -- custom-property naming convention a theme happens to use.
 local function palette_seed(manifest, dir, prefs)
   local out = json.array({})
-  if type(manifest.RootColors) ~= "string" or not themes.validate_rel(manifest.RootColors) then return out end
-  local css = read(dir .. "/" .. manifest.RootColors)
+  if type(manifest.RootColors) ~= "string" then return out end
+  local css = safe_read(dir, manifest.RootColors)
   if not css then return out end
   local chosen = type(prefs.__rootcolors) == "table" and prefs.__rootcolors or {}
   for name, default in css:gmatch("%-%-([%w_-]+)%s*:%s*([^;]+);") do
@@ -271,26 +282,29 @@ function engine.build(config, root)
     -- Keep this route separate from patch/RootColors deduplication. A theme is
     -- allowed to reuse the same file for both; only the Steam-WebKit use is
     -- browser-only, while its other role must still reach native popups.
-    local path = manifest["Steam-WebKit"]
-    if themes.validate_rel(path) and read(dir .. "/" .. path, true) then
-      assets[#assets+1] = { kind="css", path=path,
+    local raw, norm = safe_read(dir, manifest["Steam-WebKit"], true)
+    if raw and norm then
+      assets[#assets+1] = { kind="css", path=norm,
         affects={ "https?://" }, browserOnly=true }
     end
   end
-  if type(manifest.RootColors) == "string" and themes.validate_rel(manifest.RootColors) then
-    add_asset(assets, seen, dir, "css", manifest.RootColors, { ".*" })
-    local chosen = prefs.__rootcolors
-    if type(chosen) == "table" then
-      local names = {}; for name in pairs(chosen) do names[#names+1] = name end
-      table.sort(names)
-      local rules = {}
-      for _, name in ipairs(names) do
-        if tostring(name):match("^[%w_-]+$") and is_safe_css_value(chosen[name]) then
-          rules[#rules+1] = "--" .. name .. ":" .. chosen[name] .. ";"
+  if type(manifest.RootColors) == "string" then
+    local _, norm = themes.safe_asset_path(dir, manifest.RootColors)
+    if norm then
+      add_asset(assets, seen, dir, "css", norm, { ".*" })
+      local chosen = prefs.__rootcolors
+      if type(chosen) == "table" then
+        local names = {}; for name in pairs(chosen) do names[#names+1] = name end
+        table.sort(names)
+        local rules = {}
+        for _, name in ipairs(names) do
+          if tostring(name):match("^[%w_-]+$") and is_safe_css_value(chosen[name]) then
+            rules[#rules+1] = "--" .. name .. ":" .. chosen[name] .. ";"
+          end
         end
+        if #rules > 0 then assets[#assets+1] = { kind="css", path="__lumen-root-colors.css",
+          body=":root{" .. table.concat(rules) .. "}", affects={".*"} } end
       end
-      if #rules > 0 then assets[#assets+1] = { kind="css", path="__lumen-root-colors.css",
-        body=":root{" .. table.concat(rules) .. "}", affects={".*"} } end
     end
   end
   condition_assets(manifest, prefs, dir,
@@ -312,22 +326,33 @@ function engine.build(config, root)
     var probe=[document.title||window.title||"",location.href||""];
     if(document.body) probe=probe.concat(Array.from(document.body.classList).map(function(x){return "."+x}));
     if(document.documentElement) probe=probe.concat(Array.from(document.documentElement.classList).map(function(x){return "."+x}));
-    if(probe[0]==="Steam Games List")probe.push("Steam");
-    function hit(list){return list.some(function(x){return probe.some(function(v){try{return new RegExp(x).test(v)}catch(e){return false}})})}
+    if(probe[0]==="Steam Games List"||(location.href&&location.href.indexOf("browserType=4")>=0))probe.push("Steam");
+    function hit(list){return list.some(function(x){
+      if(typeof x!=="string"||!x)return false;
+      if(x.charAt(0)==="["&&x.charAt(x.length-1)==="]"){try{return !!document.querySelector(x)}catch(e){return false}}
+      if(probe.some(function(v){try{return new RegExp(x).test(v)}catch(e){return false}}))return true;
+      if(/^\.[A-Za-z0-9_-]+$/.test(x)){try{return !!document.querySelector(x)}catch(e){return false}}
+      return false;
+    })}
+    var seenAssets={};
+    Array.from(document.querySelectorAll("[data-lumen-theme-asset]")).forEach(function(n){
+      if(n.dataset&&n.dataset.lumenThemeAsset)seenAssets[n.dataset.lumenThemeAsset]=true;
+    });
     P.assets.forEach(function(a,i){
       if(a.browserOnly&&location.hostname==="steamloopback.host")return;
       if(!hit(a.affects||[".*"])) return;
-      var previous=a.path?Array.from(document.querySelectorAll("[data-lumen-theme-asset]")).filter(function(n){return n.dataset.lumenThemeAsset===a.kind+":"+a.path}):[];
+      var assetKey=a.path?(a.kind+":"+a.path):null;
+      var previous=assetKey&&seenAssets[assetKey]?[1]:[];
       if(previous.length)return;
       var id="lumen-theme-"+P.native+"-"+a.kind+"-"+i;
       if(document.getElementById(id)) return;
       if(a.kind==="css"){
-        var s;if(a.body){s=document.createElement("style");s.textContent=a.body}else{s=document.createElement("link");s.rel="stylesheet";s.href=a.url}s.id=id;if(a.path)s.dataset.lumenThemeAsset=a.kind+":"+a.path;
+        var s;if(a.body){s=document.createElement("style");s.textContent=a.body}else{s=document.createElement("link");s.rel="stylesheet";s.href=a.url}s.id=id;if(assetKey){s.dataset.lumenThemeAsset=assetKey;seenAssets[assetKey]=true;}
         (document.head||document.documentElement).appendChild(s);
       }else{
         var s=document.createElement("script");s.id=id;s.type="module";
         s.src=a.body?URL.createObjectURL(new Blob([a.body],{type:"text/javascript"})):a.url;
-        if(a.path)s.dataset.lumenThemeAsset=a.kind+":"+a.path;(document.head||document.documentElement).appendChild(s);
+        if(assetKey){s.dataset.lumenThemeAsset=assetKey;seenAssets[assetKey]=true;}(document.head||document.documentElement).appendChild(s);
       }
     });
     // Themes commonly replace Steam's icon fonts with Fluent glyphs. Keep that
@@ -349,17 +374,27 @@ function engine.build(config, root)
       var ts=document.getElementById("lumen-theme-transition-style");if(ts)ts.remove();
     })});
   })(]] .. payload .. ")"
+  local virtual_cache, virtual_cache_count, virtual_cache_bytes = {}, 0, 0
   local function virtual_provider(url)
     if type(url) ~= "string" or url:sub(1,#prefix) ~= prefix then return nil, "not found" end
     local rel = url_decode_path(url:sub(#prefix+1):gsub("[?#].*$", ""))
     local safe = normalize("", rel)
-    if not safe or safe ~= rel or not themes.validate_rel(safe) then return nil, "unsafe path" end
+    if not safe or safe == "" or safe ~= rel then return nil, "unsafe path" end
     if safe == bootstrap_path and bootstrap_body then
       return bootstrap_body, "text/javascript; charset=utf-8"
     end
-    local bytes = read(dir .. "/" .. safe, true)
+    local cached = virtual_cache[safe]
+    if cached then return cached.bytes, cached.mime end
+    local bytes, norm = safe_read(dir, safe, true)
+    if not norm then return nil, "unsafe path" end
     if not bytes then return nil, "not found" end
-    return bytes, mime(safe)
+    local m = mime(norm)
+    if virtual_cache_count < 64 and (virtual_cache_bytes + #bytes) <= 16 * 1024 * 1024 then
+      virtual_cache[safe] = { bytes = bytes, mime = m }
+      virtual_cache_count = virtual_cache_count + 1
+      virtual_cache_bytes = virtual_cache_bytes + #bytes
+    end
+    return bytes, m
   end
   local popup_assets = {}
   local popup_asset_suffix = "?lumen-theme=" ..
@@ -367,9 +402,9 @@ function engine.build(config, root)
   for _, asset in ipairs(assets) do
     if asset.kind == "css" and not asset.browserOnly then
       local body = asset.body
-      if not body and asset.path and themes.validate_rel(asset.path) then
-        local raw = read(dir .. "/" .. asset.path, true)
-        if raw then body = bundle_css(dir, asset.path, raw, POPUP_ASSET_PREFIX,
+      if not body and asset.path then
+        local raw, norm = safe_read(dir, asset.path, true)
+        if raw and norm then body = bundle_css(dir, norm, raw, POPUP_ASSET_PREFIX,
           nil, nil, false, popup_asset_suffix) end
       end
       popup_assets[#popup_assets+1] = {
@@ -377,11 +412,104 @@ function engine.build(config, root)
       }
     end
   end
+  local function affects_remote_web(affects)
+    for _, pat in ipairs(affects or { ".*" }) do
+      if type(pat) == "string" then
+        if pat == ".*" or pat:find("https", 1, true) or pat:find("steampowered", 1, true)
+            or pat:find("steamcommunity", 1, true) then
+          return true
+        end
+      end
+    end
+    return false
+  end
+  local webkit_assets = {}
+  for _, asset in ipairs(assets) do
+    if asset.kind == "css" and (asset.browserOnly or affects_remote_web(asset.affects)) then
+      local body = asset.body
+      if not body and asset.path then
+        local raw, norm = safe_read(dir, asset.path, true)
+        if raw and norm then
+          body = bundle_css(dir, norm, raw, prefix, nil, nil, false, nil)
+        end
+      end
+      if body then
+        webkit_assets[#webkit_assets+1] = {
+          body=body, path=asset.path, affects=asset.affects,
+          browserOnly=asset.browserOnly == true,
+        }
+      end
+    end
+  end
+  local webkit_early_js = nil
+  if #webkit_assets > 0 then
+    local webkit_payload = json.encode({
+      native=config.active, revision=version, palette=palette, assets=webkit_assets,
+    })
+    webkit_early_js = [[(function(P){
+      if(location.hostname==="steamloopback.host"||location.protocol==="about:")return;
+      window.__lumenThemePaletteSeed={theme:P.native,revision:P.revision,colors:P.palette||[]};
+      var compiled=P.assets.map(function(a){
+        var ms=(a.affects||[".*"]).map(function(x){
+          try{return new RegExp(x)}catch(e){return null}
+        }).filter(Boolean);
+        return {a:a,ms:ms};
+      });
+      function inject(){
+        var root=document.head||document.documentElement;
+        if(!root)return false;
+        var href=location.href||"", title=document.title||"";
+        var seen={};
+        Array.from(document.querySelectorAll('[id^="lumen-theme-"]')).forEach(function(n){
+          if(n.id==="lumen-theme-prepaint"||n.id==="lumen-theme-transition"||n.id==="lumen-theme-transition-style")return;
+          if(n.id.indexOf("lumen-theme-"+P.native+"-")!==0)n.remove();
+        });
+        Array.from(document.querySelectorAll("[data-lumen-theme-asset]")).forEach(function(n){
+          if(n.dataset&&n.dataset.lumenThemeAsset)seen[n.dataset.lumenThemeAsset]=true;
+        });
+        compiled.forEach(function(entry,i){
+          var a=entry.a;
+          if(!entry.ms.some(function(re){return re.test(href)||(title&&re.test(title))}))return;
+          var key=a.path?("css:"+a.path):null;
+          if(key&&seen[key])return;
+          var id="lumen-theme-"+P.native+"-webkit-css-"+i;
+          if(document.getElementById(id))return;
+          var s=document.createElement("style");
+          s.id=id;s.textContent=a.body;s.dataset.lumenThemeLoaded="1";
+          if(key){s.dataset.lumenThemeAsset=key;seen[key]=true;}
+          root.appendChild(s);
+        });
+        return true;
+      }
+      if(!inject()){
+        var mo=new MutationObserver(function(){if(inject())mo.disconnect()});
+        mo.observe(document,{childList:true});
+      }
+    })(]] .. webkit_payload .. ")"
+  end
   local popup_payload = json.encode({native=config.active, revision=version,
     palette=palette, assets=popup_assets})
   local popup_hook = [[(function(P){
     window.__lumenPopupThemeHook=P.native;
-    function matches(patterns,probe){return (patterns||[".*"]).some(function(x){return probe.some(function(v){try{return new RegExp(x).test(v)}catch(e){return false}})})}
+    var compiledAssets=(P.assets||[]).map(function(a){
+      var matchers=(a.affects||[".*"]).map(function(x){
+        if(typeof x!=="string"||!x)return null;
+        if(x.charAt(0)==="["&&x.charAt(x.length-1)==="]")return {attrSel:x};
+        var re=null;try{re=new RegExp(x)}catch(e){}
+        var classSel=/^\.[A-Za-z0-9_-]+$/.test(x)?x:null;
+        return re||classSel?{re:re,classSel:classSel}:null;
+      }).filter(Boolean);
+      return {a:a,m:matchers};
+    });
+    function matches(matchers,probe,d){
+      for(var i=0;i<matchers.length;i++){
+        var m=matchers[i];
+        if(m.attrSel){try{if(d&&d.querySelector(m.attrSel))return true}catch(e){}continue}
+        if(m.re){for(var j=0;j<probe.length;j++){if(m.re.test(probe[j]))return true}}
+        if(m.classSel&&d){try{if(d.querySelector(m.classSel))return true}catch(e){}}
+      }
+      return false;
+    }
     function popupRoot(ctx){return ctx&&(ctx.root_element||ctx.m_element)}
     function isColdContextMenu(ctx){
       var params=ctx&&(ctx.params||ctx.m_rgParams)||{};
@@ -408,7 +536,7 @@ function engine.build(config, root)
       var root=popupRoot(ctx),w=ctx&&ctx.window;if(!root||!w)return;
       var Observer=w.MutationObserver||MutationObserver;
       ctx.__lumenPopupContentObserver=new Observer(function(){finishColdPopup(ctx,false)});
-      ctx.__lumenPopupContentObserver.observe(root,{childList:true,subtree:true});
+      ctx.__lumenPopupContentObserver.observe(root,{childList:true});
       if(!ctx.__lumenPopupContentTimer)ctx.__lumenPopupContentTimer=setTimeout(function(){finishColdPopup(ctx,true)},8000);
     }
     function wrapColdPopupFocus(ctx){
@@ -451,12 +579,19 @@ function engine.build(config, root)
         var classes=((params.body_class||"")+" "+(params.html_class||"")).trim().split(/\s+/).filter(Boolean).map(function(x){return "."+x});
         if(d.body)classes=classes.concat(Array.from(d.body.classList).map(function(x){return "."+x}));
         if(d.documentElement)classes=classes.concat(Array.from(d.documentElement.classList).map(function(x){return "."+x}));
-        var probe=[title,d.location&&d.location.href||""].concat(classes);if(title==="Steam Games List")probe.push("Steam");
+        var href=d.location&&d.location.href||"";
+        var probe=[title,href].concat(classes);
+        if(name)probe.push(name);
+        if(title==="Steam Games List"||name==="SP Desktop_uid0"||href.indexOf("browserType=4")>=0)probe.push("Steam");
         Array.from(d.querySelectorAll('[id^="lumen-theme-"]')).forEach(function(n){
           if(n.id==="lumen-theme-prepaint"||n.id==="lumen-theme-transition"||n.id==="lumen-theme-transition-style")return;
           if(n.id.indexOf("lumen-theme-"+P.native+"-")!==0)n.remove();
         });
-        P.assets.forEach(function(a,i){if(!matches(a.affects,probe))return;var key=a.path&&"css:"+a.path;if(key&&Array.from(d.querySelectorAll("[data-lumen-theme-asset]")).some(function(n){return n.dataset.lumenThemeAsset===key}))return;var id="lumen-theme-"+P.native+"-popup-css-"+i;if(d.getElementById(id))return;var s;if(a.body){s=d.createElement("style");s.textContent=a.body;s.dataset.lumenThemeLoaded="1"}else{s=d.createElement("link");s.rel="stylesheet";s.href=a.url;s.dataset.lumenThemeLoaded="0";var done=function(){s.dataset.lumenThemeLoaded="1";if(w.__lumenThemeReveal)w.__lumenThemeReveal(false)};s.addEventListener("load",done,{once:true});s.addEventListener("error",done,{once:true})}s.id=id;if(key)s.dataset.lumenThemeAsset=key;(d.head||d.documentElement).appendChild(s)});
+        var seenAssets={};
+        Array.from(d.querySelectorAll("[data-lumen-theme-asset]")).forEach(function(n){
+          if(n.dataset&&n.dataset.lumenThemeAsset)seenAssets[n.dataset.lumenThemeAsset]=true;
+        });
+        compiledAssets.forEach(function(entry,i){var a=entry.a;if(!matches(entry.m,probe,d))return;var key=a.path&&"css:"+a.path;if(key&&seenAssets[key])return;var id="lumen-theme-"+P.native+"-popup-css-"+i;if(d.getElementById(id))return;var s;if(a.body){s=d.createElement("style");s.textContent=a.body;s.dataset.lumenThemeLoaded="1"}else{s=d.createElement("link");s.rel="stylesheet";s.href=a.url;s.dataset.lumenThemeLoaded="0";var done=function(){s.dataset.lumenThemeLoaded="1";if(w.__lumenThemeReveal)w.__lumenThemeReveal(false)};s.addEventListener("load",done,{once:true});s.addEventListener("error",done,{once:true})}s.id=id;if(key){s.dataset.lumenThemeAsset=key;seenAssets[key]=true}(d.head||d.documentElement).appendChild(s)});
         w.__lumenThemeApplied=P.native;
         if(!hold)setTimeout(function(){reveal(false)},0);
       }catch(e){}
@@ -486,8 +621,14 @@ function engine.build(config, root)
       if(!document.documentElement){setTimeout(armDocument,0);return}
       window.__lumenDocumentThemeArmed=armKey;
       var ctx={window:window,title:"",m_strTitle:"",params:{}};
-      function apply(hold){ctx.title=document.title||"";ctx.m_strTitle=ctx.title;patch(ctx,hold)}
-      apply(true);
+      var lastSig="", pendingApply=false;
+      function docSig(){return (document.title||"")+"\0"+(document.documentElement?document.documentElement.className:"")+"\0"+(document.body?document.body.className:"")}
+      function apply(hold,force){
+        var sig=docSig();
+        if(!force&&sig===lastSig&&window.__lumenThemeApplied===P.native)return;
+        lastSig=sig;ctx.title=document.title||"";ctx.m_strTitle=ctx.title;patch(ctx,hold);
+      }
+      apply(true,true);
       function coldContextDocument(){
         if(location.protocol!=="about:")return false;
         var menuWindow=location.search.indexOf("createflags=4538378")>=0||
@@ -495,11 +636,16 @@ function engine.build(config, root)
         if(!menuWindow)return false;
         var root=document.body&&document.body.firstElementChild;return !root||!root.firstElementChild;
       }
-      var observer=new MutationObserver(function(){apply(true);if(document.readyState!=="loading"&&!coldContextDocument())ready()});
+      var observer=new MutationObserver(function(){
+        if(document.readyState!=="loading"&&!coldContextDocument()){ready();return}
+        if(pendingApply)return;
+        pendingApply=true;
+        setTimeout(function(){pendingApply=false;apply(true,false);if(document.readyState!=="loading"&&!coldContextDocument())ready()},16);
+      });
       observer.observe(document.documentElement,{childList:true,subtree:true,attributes:true,attributeFilter:["class"]});
       function ready(){
         if(coldContextDocument())return;
-        observer.disconnect();apply(false);
+        observer.disconnect();apply(false,true);
       }
       if(document.readyState==="loading")document.addEventListener("DOMContentLoaded",ready,{once:true});else ready();
     }
@@ -606,6 +752,9 @@ function engine.build(config, root)
   return { native=config.active,
     assets={ polyfill=nil, css={}, js={js}, id_prefix="theme-" .. config.active,
       virtual_provider=virtual_provider,
+      webkit_early_js=webkit_early_js,
+      shared_reload_guard_js=popup_guard_hook,
+      shared_reload_theme_js=popup_hook,
       document_bootstrap_url=document_bootstrap_url,
       document_bootstrap_source=registered_bootstrap,
       shared_bootstrap_source=registered_bootstrap,

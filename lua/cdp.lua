@@ -144,7 +144,7 @@ function cdp.route_targets(targets, channels)
   for _, ch in ipairs(channels) do
     if ch.compose then
       for _, t in ipairs(targets) do
-        if t.webSocketDebuggerUrl then
+        if t.webSocketDebuggerUrl and (t.type == nil or t.type == "page") then
           local match = ch.all or (ch.titles and t.title and ch.titles[t.title])
             or title_pattern_match(t.title, ch.title_patterns)
           if not match and t.url and ch.urls then
@@ -166,6 +166,9 @@ function cdp.route_targets(targets, channels)
               local base = routed.assets or {}
               local copied = { polyfill=base.polyfill, css={}, js={}, deferred_js={},
                 virtual_provider=base.virtual_provider,
+                webkit_early_js=base.webkit_early_js,
+                shared_reload_guard_js=base.shared_reload_guard_js,
+                shared_reload_theme_js=base.shared_reload_theme_js,
                 anonymous_web=base.anonymous_web,
                 bypass_csp=base.bypass_csp }
               for _, css in ipairs(base.css or {}) do copied.css[#copied.css+1] = css end
@@ -186,6 +189,15 @@ function cdp.route_targets(targets, channels)
             end
             if ch.assets and ch.assets.virtual_provider then
               routed.assets.virtual_provider = ch.assets.virtual_provider
+            end
+            if ch.assets and ch.assets.webkit_early_js then
+              routed.assets.webkit_early_js = ch.assets.webkit_early_js
+            end
+            if ch.assets and ch.assets.shared_reload_guard_js then
+              routed.assets.shared_reload_guard_js = ch.assets.shared_reload_guard_js
+            end
+            if ch.assets and ch.assets.shared_reload_theme_js then
+              routed.assets.shared_reload_theme_js = ch.assets.shared_reload_theme_js
             end
             if ch.assets and ch.assets.bypass_csp then
               routed.assets.bypass_csp = true

@@ -248,4 +248,31 @@ do
   assert_true(routed_base_csp[1].assets.bypass_csp == true, "base bypass_csp survives composition")
 end
 
+-- 16. Composing channels skip non-page targets (service_worker, worker) and
+-- propagate document-start theme bootstraps (webkit_early_js, shared_reload_*).
+do
+  local targets = {
+    { title = "Steam Store", type = "page", url = "https://store.steampowered.com/",
+      webSocketDebuggerUrl = "ws://localhost:8080/devtools/page/store" },
+    { title = "SW", type = "service_worker", url = "https://store.steampowered.com/sw.js",
+      webSocketDebuggerUrl = "ws://localhost:8080/devtools/page/sw" },
+    { title = "Worker", type = "worker", url = "https://steamloopback.host/worker.js",
+      webSocketDebuggerUrl = "ws://localhost:8080/devtools/page/worker" },
+  }
+  local routed = cdp.route_targets(targets, {
+    { all = true, compose = true, assets = {
+      js = { "theme" },
+      webkit_early_js = "/* early webkit */",
+      shared_reload_guard_js = "/* guard */",
+      shared_reload_theme_js = "/* popup */",
+    } },
+  })
+  assert_true(#routed == 1 and routed[1].target.title == "Steam Store",
+    "compose skips service_worker and worker targets")
+  assert_true(routed[1].assets.webkit_early_js == "/* early webkit */"
+      and routed[1].assets.shared_reload_guard_js == "/* guard */"
+      and routed[1].assets.shared_reload_theme_js == "/* popup */",
+    "compose propagates document-start theme bootstraps")
+end
+
 print("test_cdp: ALL PASS")

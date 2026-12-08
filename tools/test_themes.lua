@@ -154,6 +154,18 @@ do
     "Steam-WebKit assets are excluded from internal steamloopback documents")
   assert(not runtime.popup_hook:find("webkit%-only%-marker"),
     "popup hook does not carry Store/Community CSS that can never match a native menu")
+  assert(type(runtime.assets.webkit_early_js) == "string"
+      and runtime.assets.webkit_early_js:find("webkit-only-marker", 1, true)
+      and runtime.assets.webkit_early_js:find("steamloopback.host", 1, true),
+    "remote Store/Community pages receive an inline document-start WebKit CSS bootstrap")
+  assert(runtime.popup_hook:find('name==="SP Desktop_uid0"||href.indexOf("browserType=4")>=0', 1, true),
+    "main shell matches ^Steam$ immediately after RestartJSContext even before document.title is set")
+  assert(runtime.popup_hook:find("querySelector", 1, true)
+      and runtime.assets.js[1]:find("querySelector", 1, true),
+    "surface matchers support CSS attribute and class selectors used by Millennium themes")
+  assert(runtime.assets.shared_reload_guard_js == runtime.popup_guard_hook
+      and runtime.assets.shared_reload_theme_js == runtime.popup_hook,
+    "runtime exposes document-start reload hooks for SharedJSContext")
   assert(runtime.assets.js[1]:find("z.css", 1, true)
       < runtime.assets.js[1]:find("a.css", 1, true),
     "condition assets retain their manifest cascade order")
@@ -274,19 +286,54 @@ do
   fs.remove_all(root)
 end
 
--- Review fixes: manifest path traversal, ZIP symlink pre-check, CSS injection
--- hardening, HTTPS-only download policy, and stale-config-safe override consume.
+-- Review fixes: manifest path normalization & traversal rejection, ZIP symlink
+-- pre-check, CSS injection hardening, HTTPS-only download policy, and
+-- stale-config-safe override consume.
 do
+  -- Legitimate Millennium skin.json relative path conventions normalize cleanly.
+  local m_dot = assert(themes.validate_manifest({ name="T", author="A", description="D",
+    RootColors="./colors.css", ["Steam-WebKit"]="./src/css/webkit.css" }),
+    "RootColors and Steam-WebKit accept leading ./")
+  eq(m_dot.RootColors, "colors.css", "leading ./ is stripped from RootColors")
+  eq(m_dot["Steam-WebKit"], "src/css/webkit.css", "leading ./ is stripped from Steam-WebKit")
+
+  local m_slash = assert(themes.validate_manifest({ name="T", author="A", description="D",
+    RootColors="/colors.css" }), "RootColors accepts leading / relative to theme root")
+  eq(m_slash.RootColors, "colors.css", "leading / is stripped to theme-relative path")
+
+  local m_empty = assert(themes.validate_manifest({ name="T", author="A", description="D",
+    RootColors="", ["Steam-WebKit"]="" }), "empty string means no asset file")
+  eq(m_empty.RootColors, nil, "empty RootColors normalizes to nil")
+  eq(m_empty["Steam-WebKit"], nil, "empty Steam-WebKit normalizes to nil")
+
+  local m_win = assert(themes.validate_manifest({ name="T", author="A", description="D",
+    RootColors="css\\root.css",
+    Patches={{ MatchRegexString=".*", TargetCss="css//main.css?v=2" }},
+    Conditions={ Mode={ values={ on={ TargetJs={ src="sub\\good.js" } } } } } }),
+    "Windows backslashes and redundant slashes/queries normalize cleanly")
+  eq(m_win.RootColors, "css/root.css", "backslashes normalize to forward slashes")
+  eq(m_win.Patches[1].TargetCss, "css/main.css", "redundant slashes and query strings normalize")
+  eq(m_win.Conditions.Mode.values.on.TargetJs.src, "sub/good.js", "Conditions TargetJs.src normalizes backslashes")
+
+  -- Actual path traversal, drive letters, UNC paths, and control chars remain rejected.
   assert(not themes.validate_manifest({ name="T", author="A", description="D",
-    RootColors="../escape.css" }), "RootColors rejects traversal")
+    RootColors="../escape.css" }), "RootColors rejects ../ traversal")
   assert(not themes.validate_manifest({ name="T", author="A", description="D",
-    ["Steam-WebKit"]="/etc/passwd" }), "Steam-WebKit rejects absolute paths")
+    RootColors="/../escape.css" }), "RootColors rejects /../ traversal")
+  assert(not themes.validate_manifest({ name="T", author="A", description="D",
+    RootColors="a/../../etc/passwd" }), "RootColors rejects nested ../../ traversal")
+  assert(not themes.validate_manifest({ name="T", author="A", description="D",
+    RootColors="C:\\Windows\\win.ini" }), "RootColors rejects Windows drive letters")
+  assert(not themes.validate_manifest({ name="T", author="A", description="D",
+    ["Steam-WebKit"]="//evil.example/a.css" }), "Steam-WebKit rejects protocol-relative/UNC paths")
+  assert(not themes.validate_manifest({ name="T", author="A", description="D",
+    RootColors="foo\0bar.css" }), "RootColors rejects NUL bytes")
   assert(not themes.validate_manifest({ name="T", author="A", description="D",
     Conditions={ Mode={ values={ on={ TargetCss={ src="../bad.css" } } } } } }),
     "Conditions TargetCss.src rejects traversal")
   assert(not themes.validate_manifest({ name="T", author="A", description="D",
-    Conditions={ Mode={ values={ on={ TargetJs={ src="sub\\bad.js" } } } } } }),
-    "Conditions TargetJs.src rejects backslashes")
+    Conditions={ Mode={ values={ on={ TargetJs={ src="sub\\..\\bad.js" } } } } } }),
+    "Conditions TargetJs.src rejects backslash traversal")
 
   -- ZIP symlink pre-check before extraction.
   local tmp = "/tmp/lumen-theme-zip-sec-" .. tostring(os.time())

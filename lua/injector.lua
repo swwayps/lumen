@@ -718,7 +718,31 @@ local function conn_new(target, assets, registry, manager, recovery, browser_tar
     recovery_url = nil,
     recovery_failed = false,
     visibility_probe_id = nil,
+    doc_script_ids = {},
+    pending_doc_script_ids = {},
+    webkit_doc_installed = false,
   }, Conn)
+end
+
+function Conn:_is_remote_webkit_target()
+  if self.browser_target then return true end
+  local u = tostring(self.url or "")
+  return u:find("^https://") ~= nil and u:find("^https://steamloopback%.host") == nil
+end
+
+function Conn:_install_webkit_early()
+  local early_js = self.assets and self.assets.webkit_early_js
+  if type(early_js) ~= "string" or not self:_is_remote_webkit_target() then return end
+  if not self.webkit_doc_installed then
+    self.webkit_doc_installed = true
+    local id = self.session._id + 1
+    if send_cmd(self.sock, self.session, "Page.addScriptToEvaluateOnNewDocument",
+        { source = early_js }) then
+      self.pending_doc_script_ids[id] = true
+    end
+  end
+  send_cmd(self.sock, self.session, "Runtime.evaluate",
+    { expression = early_js, returnByValue = true })
 end
 
 -- Ask the page for its readyState; we inject once it reports "complete".
@@ -892,6 +916,7 @@ function Conn:connect()
   -- pages, or a theme virtual-provider target). Ungated so parental anonymous
   -- reloads still enable Fetch, not only theme targets.
   if plan.fetch then self:_enable_fetch() end
+  if plan.page then self:_install_webkit_early() end
   if plan.binding then
     send_cmd(c, self.session, "Runtime.addBinding", { name = BINDING })
   end
@@ -1123,16 +1148,23 @@ function Conn:drain()
           send_cmd(c, self.session, "Page.navigate", { url = recovery_url })
         end
       elseif (m.kind == "result" or m.kind == "error")
+          and self.pending_doc_script_ids and self.pending_doc_script_ids[m.id] then
+        self.pending_doc_script_ids[m.id] = nil
+        local ident = m.kind == "result" and m.result and m.result.identifier
+        if type(ident) == "string" and ident ~= "" then
+          self.doc_script_ids[#self.doc_script_ids + 1] = ident
+        end
+      elseif (m.kind == "result" or m.kind == "error")
           and self.deferred_after_id and m.id == self.deferred_after_id then
         self:_inject_deferred()
       elseif m.kind == "result" and self.ready_probe_id and m.id == self.ready_probe_id then
         -- Reply to our document.readyState probe.
         self.ready_probe_id = nil
         local val = m.result and m.result.result and m.result.result.value
-        if val == "complete" then
+        if val == "complete" or val == "interactive" then
           self:_inject_once()
         end
-        -- If "loading"/"interactive", wait for Page.loadEventFired below.
+        -- If "loading", wait for Page.domContentEventFired / Page.loadEventFired below.
       elseif m.kind == "result" and self.visibility_probe_id and m.id == self.visibility_probe_id then
         self.visibility_probe_id = nil
         local visible = m.result and m.result.result and m.result.result.value == true
@@ -1192,6 +1224,10 @@ function Conn:drain()
                m.method == "Runtime.executionContextsCleared" then
           if m.method == "Runtime.executionContextCreated" and
              self.title == "SharedJSContext" and self.manager then
+            if self.manager.theme_reload_pending then
+              self.manager.theme_reload_cleared = true
+              self.manager.next_attempt = 0
+            end
             self.manager.theme_reload_pending = false
             self.manager.theme_reload_deadline = nil
           end
@@ -1242,6 +1278,15 @@ function Conn:close()
   if self.manager and self.ws_url then
     self.manager:set_view_visibility(self.ws_url, false)
   end
+  if self.sock and self.session and self.doc_script_ids then
+    for _, ident in ipairs(self.doc_script_ids) do
+      pcall(send_cmd, self.sock, self.session,
+        "Page.removeScriptToEvaluateOnNewDocument", { identifier = ident })
+    end
+  end
+  self.doc_script_ids = {}
+  self.pending_doc_script_ids = {}
+  self.webkit_doc_installed = false
   if self.sock then pcall(function() self.sock:close() end) end
   self.sock = nil
 end
@@ -1877,6 +1922,7 @@ end
 function State:poll_timeout()
   if self:needs_fast_tick() then return 0.01 end
   if not self.attached_once then return injector.DISCOVER_INTERVAL end
+  if self.theme_reload_pending then return 0.05 end
   return 1
 end
 -- Sync the routed target set for `channels` into live connections. Existing
@@ -1946,7 +1992,7 @@ function State:_discover()
     return
   end
   self.backoff = 1
-  self.next_attempt = 0
+  self.next_attempt = now + self:idle_delay()
   self.gamepad_ui = injector.targets_have_gamepad_ui(targets)
   if self:observe_shared_generation(targets) then
     log("new SharedJSContext generation -> returning to early bootstrap")
@@ -2017,8 +2063,46 @@ function State:commit_pending_channels()
     log("theme reload postponed: browser gateway was not ready")
     return false
   end
+  -- Arm the preserved SharedJSContext connection with document-start theme
+  -- hooks before RestartJSContext() runs so Steam's main window is themed on
+  -- its very first paint even when native file preloading is not active.
+  local reload_guard, reload_theme
+  for _, ch in ipairs(pending or {}) do
+    local a = ch.assets
+    if type(a) == "table" then
+      if type(a.shared_reload_guard_js) == "string" then reload_guard = a.shared_reload_guard_js end
+      if type(a.shared_reload_theme_js) == "string" then reload_theme = a.shared_reload_theme_js end
+    end
+  end
+  for _, conn in pairs(self.conns) do
+    if conn.sock and conn.session and conn.title == "SharedJSContext" then
+      if conn.doc_script_ids then
+        for _, ident in ipairs(conn.doc_script_ids) do
+          pcall(send_cmd, conn.sock, conn.session,
+            "Page.removeScriptToEvaluateOnNewDocument", { identifier = ident })
+        end
+        conn.doc_script_ids = {}
+      end
+      conn.pending_doc_script_ids = conn.pending_doc_script_ids or {}
+      if reload_guard then
+        local id = conn.session._id + 1
+        if send_cmd(conn.sock, conn.session, "Page.addScriptToEvaluateOnNewDocument",
+            { source = reload_guard }) then
+          conn.pending_doc_script_ids[id] = true
+        end
+      end
+      if reload_theme then
+        local id = conn.session._id + 1
+        if send_cmd(conn.sock, conn.session, "Page.addScriptToEvaluateOnNewDocument",
+            { source = reload_theme }) then
+          conn.pending_doc_script_ids[id] = true
+        end
+      end
+    end
+  end
   self.theme_reload_pending = true
-  self.theme_reload_deadline = os.time() + 5
+  self.theme_reload_cleared = nil
+  self.theme_reload_deadline = socket.gettime() + 5
   return true
 end
 function State:is_gamepad_ui()
@@ -2459,6 +2543,11 @@ function State:tick()
         self.conns[url] = nil
       end
     end
+  end
+  if self.theme_reload_cleared then
+    self.theme_reload_cleared = nil
+    self.next_attempt = 0
+    self:_discover()
   end
 end
 

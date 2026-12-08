@@ -167,27 +167,58 @@ local function safe_name(s)
 end
 
 local function validate_rel(path)
-  if type(path) ~= "string" or path == "" or path:find("%z") or path:sub(1, 1) == "/"
-      or path:find("\\", 1, true) then return nil, "unsafe asset path" end
-  for part in path:gmatch("[^/]+") do
-    if part == "." or part == ".." then return nil, "unsafe asset path" end
+  if type(path) ~= "string" then return nil, "unsafe asset path" end
+  if path == "" then return "" end
+  if path:find("[%z%c]") then return nil, "unsafe asset path" end
+  local clean = path:gsub("[?#].*$", "")
+  if clean == "" then return nil, "unsafe asset path" end
+  if clean:match("^[%a]:") or clean:match("^[%a][%w+.-]*://") then
+    return nil, "unsafe asset path"
   end
-  return path
+  local s = clean:gsub("\\", "/")
+  if s:sub(1, 2) == "//" then return nil, "unsafe asset path" end
+  if s:sub(1, 1) == "/" then s = s:sub(2) end
+  local parts = {}
+  for part in s:gmatch("[^/]+") do
+    if part == ".." then return nil, "unsafe asset path" end
+    if part ~= "." then parts[#parts + 1] = part end
+  end
+  if #parts == 0 then return nil, "unsafe asset path" end
+  return table.concat(parts, "/")
 end
 
 themes.validate_rel = validate_rel
 
+function themes.safe_asset_path(root, rel)
+  if type(root) ~= "string" or root == "" then return nil, "invalid theme root" end
+  local norm, err = validate_rel(rel)
+  if not norm or norm == "" then return nil, err or "empty asset path" end
+  local cur = root
+  for part in norm:gmatch("[^/]+") do
+    cur = cur .. "/" .. part
+    if lfs.symlinkattributes(cur, "mode") == "link" then
+      return nil, "symbolic links are not allowed in themes"
+    end
+  end
+  return cur, norm
+end
+
 local function validate_targets(value)
-  if type(value) == "string" then return validate_rel(value) end
+  if type(value) == "string" then
+    local norm, err = validate_rel(value)
+    if err then return nil, err end
+    return norm ~= "" and norm or nil
+  end
   if type(value) ~= "table" then return nil, "unsafe asset path" end
-  local count = 0
+  local out, count = {}, 0
   for i, path in ipairs(value) do
     count = count + 1
-    local _, err = validate_rel(path)
+    local norm, err = validate_rel(path)
     if err then return nil, "item " .. tostring(i) .. ": " .. err end
+    if norm ~= "" then out[#out + 1] = norm end
   end
   if count == 0 then return nil, "asset list must not be empty" end
-  return value
+  return out
 end
 
 function themes.validate_manifest(data)
@@ -196,12 +227,14 @@ function themes.validate_manifest(data)
     if type(data[key]) ~= "string" then return nil, "skin.json missing string " .. key end
   end
   if data.RootColors ~= nil then
-    local _, err = validate_rel(data.RootColors)
+    local norm, err = validate_rel(data.RootColors)
     if err then return nil, "RootColors: " .. err end
+    data.RootColors = norm ~= "" and norm or nil
   end
   if data["Steam-WebKit"] ~= nil then
-    local _, err = validate_rel(data["Steam-WebKit"])
+    local norm, err = validate_rel(data["Steam-WebKit"])
     if err then return nil, "Steam-WebKit: " .. err end
+    data["Steam-WebKit"] = norm ~= "" and norm or nil
   end
   if data.Patches ~= nil and type(data.Patches) ~= "table" then return nil, "Patches must be an array" end
   for i, patch in ipairs(data.Patches or {}) do
@@ -210,7 +243,9 @@ function themes.validate_manifest(data)
     end
     for _, key in ipairs({ "TargetCss", "TargetJs" }) do
       if patch[key] ~= nil then
-        local _, err = validate_targets(patch[key]); if err then return nil, "Patches[" .. i .. "]." .. key .. ": " .. err end
+        local norm, err = validate_targets(patch[key])
+        if err then return nil, "Patches[" .. i .. "]." .. key .. ": " .. err end
+        patch[key] = norm
       end
     end
   end
@@ -223,11 +258,12 @@ function themes.validate_manifest(data)
             for _, key in ipairs({ "TargetCss", "TargetJs" }) do
               local target = val[key]
               if type(target) == "table" and target.src ~= nil then
-                local _, err = validate_rel(target.src)
+                local norm, err = validate_rel(target.src)
                 if err then
                   return nil, "Conditions." .. tostring(cname) .. ".values." .. tostring(vname)
                     .. "." .. key .. ".src: " .. err
                 end
+                target.src = norm ~= "" and norm or nil
               end
             end
           end
@@ -284,7 +320,8 @@ function themes.list(root, origins)
         end
         local root_colors = json.array({})
         if type(manifest.RootColors) == "string" then
-          local css = read_file(entry.path .. "/" .. manifest.RootColors)
+          local rc_path = themes.safe_asset_path(entry.path, manifest.RootColors)
+          local css = rc_path and read_file(rc_path) or nil
           if css then
             for name, value in css:gmatch("%-%-([%w_-]+)%s*:%s*([^;]+);") do
               value = value:match("^%s*(.-)%s*$")
