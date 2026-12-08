@@ -47,6 +47,46 @@
     _lastRelay["__lumenOpen"] = 0;
     relay("__lumenClose");
   }
+  // Inspect Steam's authoritative main-window route (living on SharedJSContext,
+  // reachable via window.opener from the desktop shell). Returns { pathname,
+  // isBrowser } or null when unavailable (older Steam builds or unit tests).
+  function getMainWindowRoute() {
+    var hosts = [window];
+    try { if (window.opener && window.opener !== window) hosts.push(window.opener); } catch (_) {}
+    for (var i = 0; i < hosts.length; i++) {
+      try {
+        var h = hosts[i];
+        if (!h) continue;
+        var p = "";
+        var sw = h.SteamUIStore && h.SteamUIStore.WindowStore
+          && h.SteamUIStore.WindowStore.SteamUIWindows;
+        if (sw && sw[0] && typeof sw[0].m_locationPathname === "string") {
+          p = sw[0].m_locationPathname;
+        }
+        var bm = h.MainWindowBrowserManager;
+        if (!p && bm && bm.m_lastLocation && typeof bm.m_lastLocation.pathname === "string") {
+          p = bm.m_lastLocation.pathname;
+        }
+        if (p) {
+          var lower = p.toLowerCase();
+          return {
+            pathname: p,
+            isBrowser: lower === "/browser" || lower.indexOf("/browser/") === 0,
+          };
+        }
+      } catch (_) {}
+    }
+    return null;
+  }
+
+  function syncShellWebviewFlagFromRoute() {
+    if (window.__lumenShellTarget !== true) return;
+    var route = getMainWindowRoute();
+    if (route && route.isBrowser === false) {
+      window.__lumenWebviewVisible = false;
+    }
+  }
+
   // When clicked in the desktop shell and no Store/Community webview is known
   // to be covering it, open locally right away — matching requestClose() — so
   // clicking the menubar button is instant even if the single-threaded sidecar
@@ -56,6 +96,7 @@
   // optimistic shell copy.
   function requestOpen() {
     var optimistic = false;
+    syncShellWebviewFlagFromRoute();
     if (window.__lumenShellTarget === true
         && !window.__lumenWebviewVisible
         && typeof openOverlay === "function") {

@@ -1172,12 +1172,12 @@ function runResizeAndThemeCleanupTest() {
   // Fire a burst of 5 resize events as window narrows from 1600 -> 1100
   width = 1100;
   rightClusterLeft = 880;
-  const timersBeforeBurst = timers.filter((t) => !t.cleared && t.delay === 16).length;
+  const timersBeforeBurst = timers.filter((t) => !t.cleared && t.delay === 180).length;
   for (let i = 0; i < 5; i++) listeners.resize.forEach((fn) => fn());
-  const scheduledByBurst = timers.filter((t) => !t.cleared && t.delay === 16).length - timersBeforeBurst;
+  const scheduledByBurst = timers.filter((t) => !t.cleared && t.delay === 180).length - timersBeforeBurst;
 
   // Run the single coalesced reposition timer
-  const repositionJob = timers.find((t) => !t.cleared && t.delay === 16);
+  const repositionJob = timers.find((t) => !t.cleared && t.delay === 180);
   if (repositionJob) { repositionJob.cleared = true; repositionJob.fn(); }
   const afterResizeRect = findById(root, "lumen-moon-btn").getBoundingClientRect();
 
@@ -1208,5 +1208,213 @@ if (resizeCheck.resizeListenersBefore !== 1 ||
   process.exit(1);
 }
 console.log("ok   [resize/theme cleanup]: coalesced resize relocation + zero listener/observer leaks");
+
+// Regression (Fix 2a): inline style mutations (e.g. --mX/--mY on pointermove)
+// inside headerRoot must NOT be observed by fallbackMutationObserver and must
+// NOT trigger placeFallbackButton / collectHeaderControls.
+function runStyleMutationNoThrashTest() {
+  const { root, head, body, menubar, spacer } = buildShell(["Steam", "View", "Friends", "Games", "Help"]);
+  const titlebar = menubar.parentElement;
+  titlebar.getBoundingClientRect = () => ({ x: 0, y: 0, left: 0, top: 0, right: 1600, bottom: 40, width: 1600, height: 40 });
+  menubar.getBoundingClientRect = () => ({ x: 10, y: 8, left: 10, top: 8, right: 260, bottom: 32, width: 250, height: 24 });
+  spacer.getBoundingClientRect = () => ({ x: 270, y: 0, left: 270, top: 0, right: 1200, bottom: 40, width: 930, height: 40 });
+
+  const headerChild = new El("button");
+  headerChild.textContent = "Store";
+  let childRectCalls = 0;
+  headerChild.getBoundingClientRect = () => {
+    childRectCalls++;
+    return { x: 1220, y: 8, left: 1220, top: 8, right: 1300, bottom: 32, width: 80, height: 24 };
+  };
+  titlebar.appendChild(headerChild);
+
+  const timers = [];
+  const mutationObservations = [];
+  const resizeObservedTargets = [];
+  const doc = {
+    head, body, documentElement: root,
+    createElement: (t) => new El(t),
+    getElementById: (id) => findById(root, id),
+    querySelectorAll: () => walk(root),
+    addEventListener() {}, removeEventListener() {},
+    elementFromPoint: () => spacer,
+  };
+  const win = {
+    innerWidth: 1600, innerHeight: 900,
+    __lumenThemeApplied: "CustomTheme",
+    addEventListener() {}, removeEventListener() {},
+    Millennium: { callServerMethod: () => Promise.resolve("{}") },
+  };
+  const ctx = {
+    window: win, document: doc,
+    location: { hostname: "steamloopback.host" },
+    console: { log() {}, warn() {}, error() {} },
+    setTimeout(fn, delay) { const job = { fn, delay, cleared: false }; timers.push(job); return job; },
+    clearTimeout(job) { if (job) job.cleared = true; },
+    Date, Promise, Array, Set, Number, Math, String, RegExp, Object, JSON,
+    getComputedStyle: () => ({
+      display: "flex", visibility: "visible", opacity: "1",
+      backgroundColor: "rgb(20, 20, 20)", color: "rgb(220, 220, 220)",
+      getPropertyValue: () => "",
+    }),
+    MutationObserver: class {
+      constructor(cb) { this.cb = cb; }
+      observe(target, opts) { mutationObservations.push({ target, opts, cb: this.cb }); }
+      disconnect() {}
+    },
+    ResizeObserver: class {
+      constructor(cb) { this.cb = cb; }
+      observe(target) { resizeObservedTargets.push(target); }
+      disconnect() {}
+    },
+  };
+  vm.createContext(ctx);
+  vm.runInContext(SOURCE, ctx, { filename: "lumen_menu.js" });
+
+  const fallbackObs = mutationObservations.find((o) => o.target === titlebar);
+  if (!fallbackObs || !fallbackObs.opts || !Array.isArray(fallbackObs.opts.attributeFilter)) {
+    throw new Error("fallbackMutationObserver did not observe headerRoot with attributeFilter");
+  }
+  if (fallbackObs.opts.attributeFilter.includes("style")) {
+    throw new Error("fallbackMutationObserver must NOT include 'style' in attributeFilter");
+  }
+  if (!resizeObservedTargets.includes(titlebar)) {
+    throw new Error("fallbackResizeObserver must observe headerRoot");
+  }
+
+  // Simulate pointermove updating --mX / --mY inline styles inside headerRoot.
+  // Because "style" is excluded from attributeFilter, only matching attributes
+  // would invoke the callback.
+  const rectCallsBefore = childRectCalls;
+  const timersBefore = timers.filter((t) => !t.cleared && t.delay === 180).length;
+  for (let i = 0; i < 60; i++) {
+    headerChild.style.setProperty("--mX", i + "px");
+    headerChild.style.setProperty("--mY", (i * 2) + "px");
+    if (fallbackObs.opts.attributeFilter.includes("style")) {
+      fallbackObs.cb([{ type: "attributes", attributeName: "style", target: headerChild }]);
+    }
+  }
+  const timersAfter = timers.filter((t) => !t.cleared && t.delay === 180).length;
+  if (timersAfter !== timersBefore || childRectCalls !== rectCallsBefore) {
+    throw new Error("inline style mutations triggered reposition or layout reads");
+  }
+}
+runStyleMutationNoThrashTest();
+console.log("ok   [fix2 style mutation]: inline style updates never trigger fallback relayout");
+
+// Regression (Fix 2b): watchdog fast-path skips collectHeaderControls and 9-point
+// probing when #lumen-moon-btn is healthy and hit-tests to itself (or a child),
+// yet still recovers immediately when occluded or detached.
+function runWatchdogFastPathTest() {
+  const { root, head, body, menubar, spacer } = buildShell(["Steam", "View", "Friends", "Games", "Help"]);
+  const titlebar = menubar.parentElement;
+  titlebar.getBoundingClientRect = () => ({ x: 0, y: 0, left: 0, top: 0, right: 1600, bottom: 40, width: 1600, height: 40 });
+  menubar.getBoundingClientRect = () => ({ x: 10, y: 8, left: 10, top: 8, right: 260, bottom: 32, width: 250, height: 24 });
+  spacer.getBoundingClientRect = () => ({ x: 270, y: 0, left: 270, top: 0, right: 1200, bottom: 40, width: 930, height: 40 });
+
+  let controlRectReads = 0;
+  const rightBtn = new El("button");
+  rightBtn.textContent = "Downloads";
+  rightBtn.getBoundingClientRect = () => {
+    controlRectReads++;
+    return { x: 1220, y: 8, left: 1220, top: 8, right: 1320, bottom: 32, width: 100, height: 24 };
+  };
+  titlebar.appendChild(rightBtn);
+
+  const occluder = new El("div");
+  let occluded = false;
+  let efpCalls = 0;
+  let btnRef = null;
+  let btnChild = null;
+  const timers = [];
+
+  const doc = {
+    head, body, documentElement: root,
+    createElement: (t) => new El(t),
+    getElementById: (id) => findById(root, id),
+    querySelectorAll: () => walk(root),
+    addEventListener() {}, removeEventListener() {},
+    elementFromPoint: (x, y) => {
+      efpCalls++;
+      if (btnRef && btnRef.style.getPropertyValue("pointer-events") !== "none") {
+        const r = btnRef.getBoundingClientRect();
+        if (x >= r.left && x <= r.right && y >= r.top && y <= r.bottom) {
+          return occluded ? occluder : (btnChild || btnRef);
+        }
+      }
+      return spacer;
+    },
+  };
+  const win = {
+    innerWidth: 1600, innerHeight: 900,
+    __lumenThemeApplied: "CustomTheme",
+    addEventListener() {}, removeEventListener() {},
+    Millennium: { callServerMethod: () => Promise.resolve("{}") },
+  };
+  const ctx = {
+    window: win, document: doc,
+    location: { hostname: "steamloopback.host" },
+    console: { log() {}, warn() {}, error() {} },
+    setTimeout(fn, delay) { const job = { fn, delay, cleared: false }; timers.push(job); return job; },
+    clearTimeout(job) { if (job) job.cleared = true; },
+    Date, Promise, Array, Set, Number, Math, String, RegExp, Object, JSON,
+    getComputedStyle: () => ({
+      display: "flex", visibility: "visible", opacity: "1",
+      backgroundColor: "rgb(20, 20, 20)", color: "rgb(220, 220, 220)",
+      getPropertyValue: () => "",
+    }),
+    MutationObserver: class { observe() {} disconnect() {} },
+    ResizeObserver: class { observe() {} disconnect() {} },
+  };
+  vm.createContext(ctx);
+  vm.runInContext(SOURCE, ctx, { filename: "lumen_menu.js" });
+
+  btnRef = findById(root, "lumen-moon-btn");
+  if (!btnRef) throw new Error("fallback button not created");
+  btnChild = new El("svg");
+  btnRef.appendChild(btnChild);
+
+  // 1. Healthy watchdog tick: fast-path hits btnChild (descendant of btn),
+  //    executes at most 1 elementFromPoint and 0 header control layout scans.
+  const efpBeforeHealthy = efpCalls;
+  const readsBeforeHealthy = controlRectReads;
+  const tick1 = timers.find((t) => !t.cleared && t.delay === 2000);
+  if (!tick1) throw new Error("watchdog timer not scheduled");
+  tick1.cleared = true;
+  tick1.fn();
+  if (efpCalls - efpBeforeHealthy !== 1) {
+    throw new Error("healthy watchdog should run exactly 1 center elementFromPoint, got " + (efpCalls - efpBeforeHealthy));
+  }
+  if (controlRectReads !== readsBeforeHealthy) {
+    throw new Error("healthy watchdog must skip collectHeaderControls, got " + (controlRectReads - readsBeforeHealthy) + " reads");
+  }
+
+  // 2. Occluded button: center hit-test returns occluder -> watchdog must drop
+  //    out of fast-path and run full recovery (re-probing / re-creating button).
+  occluded = true;
+  const readsBeforeOccluded = controlRectReads;
+  const tick2 = timers.find((t) => !t.cleared && t.delay === 2000);
+  if (!tick2) throw new Error("second watchdog timer not scheduled");
+  tick2.cleared = true;
+  tick2.fn();
+  const recoveredBtn = findById(root, "lumen-moon-btn");
+  if (!recoveredBtn || controlRectReads <= readsBeforeOccluded) {
+    throw new Error("occluded button did not trigger full watchdog recovery");
+  }
+
+  // 3. Detached button: watchdog immediately re-anchors it.
+  occluded = false;
+  recoveredBtn.remove();
+  btnRef = null;
+  const tick3 = timers.find((t) => !t.cleared && t.delay === 2000);
+  if (!tick3) throw new Error("third watchdog timer not scheduled");
+  tick3.cleared = true;
+  tick3.fn();
+  if (!findById(root, "lumen-moon-btn")) {
+    throw new Error("detached button was not recovered by watchdog");
+  }
+}
+runWatchdogFastPathTest();
+console.log("ok   [fix2 watchdog fast-path]: skips full scan when healthy, recovers on occlusion/detachment");
 
 console.log("\nall ok");

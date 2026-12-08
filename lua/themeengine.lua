@@ -467,15 +467,30 @@ function engine.build(config, root, options)
     or nil
   for _, asset in ipairs(assets) do
     if asset.kind == "css" and not asset.browserOnly then
-      local body = asset.body
-      if not body and asset.path then
-        local raw, norm = safe_read(dir, asset.path, true)
-        if raw and norm then body = bundle_css(dir, norm, raw, popup_asset_prefix,
-          nil, nil, false, popup_asset_suffix) end
+      if asset.body then
+        popup_assets[#popup_assets+1] = {
+          body=asset.body, path=asset.path, affects=asset.affects,
+        }
+      elseif asset.path then
+        local full, norm = themes.safe_asset_path(dir, asset.path)
+        if full and norm then
+          if native_preload then
+            popup_assets[#popup_assets+1] = {
+              url=popup_asset_prefix .. url_encode_path(norm) .. popup_asset_suffix,
+              path=asset.path, affects=asset.affects,
+            }
+          else
+            local raw = read(full, true)
+            if raw then
+              local body = bundle_css(dir, norm, raw, popup_asset_prefix,
+                nil, nil, false, popup_asset_suffix)
+              popup_assets[#popup_assets+1] = {
+                body=body, path=asset.path, affects=asset.affects,
+              }
+            end
+          end
+        end
       end
-      popup_assets[#popup_assets+1] = {
-        body=body, path=asset.path, affects=asset.affects,
-      }
     end
   end
   local function affects_remote_web(affects)
@@ -661,7 +676,7 @@ function engine.build(config, root, options)
           var t=d.getElementById("lumen-theme-transition");if(t)t.remove();var ts=d.getElementById("lumen-theme-transition-style");if(ts)ts.remove();
         }
         w.__lumenThemeReveal=reveal;
-        if(!w.__lumenThemeRevealTimer)w.__lumenThemeRevealTimer=setTimeout(function(){reveal(true)},8000);
+        if(!w.__lumenThemeRevealTimer)w.__lumenThemeRevealTimer=setTimeout(function(){if(w.__lumenThemeReveal)w.__lumenThemeReveal(true)},8000);
         var title=ctx.title||ctx.m_strTitle||d.title||"";
         var params=ctx.params||ctx.m_rgParams||{};
         var name=ctx.m_strName||"",html=d.documentElement;
@@ -691,8 +706,9 @@ function engine.build(config, root, options)
         });
         var hasPendingLink=false;
         compiledAssets.forEach(function(entry,i){var a=entry.a;if(!matches(entry.m,probe,d))return;var key=a.path&&"css:"+a.path;if(key&&seenAssets[key])return;var id="lumen-theme-"+P.native+"-popup-css-"+i;var existing=d.getElementById(id);if(existing&&!isStaleNode(existing))return;if(existing)id="lumen-theme-"+P.native+"-"+(P.build||"next")+"-popup-css-"+i;if(d.getElementById(id))return;var s;if(a.body){s=d.createElement("style");s.textContent=a.body;s.dataset.lumenThemeLoaded="1"}else{s=d.createElement("link");s.rel="stylesheet";s.href=a.url;s.dataset.lumenThemeLoaded="0";hasPendingLink=true;var done=function(){s.dataset.lumenThemeLoaded="1";if(w.__lumenThemeReveal)w.__lumenThemeReveal(false)};s.addEventListener("load",done,{once:true});s.addEventListener("error",done,{once:true})}s.id=id;if(P.build)s.dataset.lumenThemeBuild=P.build;if(key){s.dataset.lumenThemeAsset=key;seenAssets[key]=true}(d.head||d.documentElement).appendChild(s)});
+        var pendingLink=hasPendingLink||Array.from(d.querySelectorAll('[data-lumen-theme-asset^="css:"]')).some(function(n){return !isStaleNode(n)&&n.tagName==="LINK"&&n.dataset.lumenThemeLoaded!=="1"&&!n.sheet});
         if(staleNodes.length){
-          if(hasPendingLink){w.__lumenStaleThemeNodes=staleNodes}
+          if(pendingLink){w.__lumenStaleThemeNodes=staleNodes}
           else{staleNodes.forEach(function(n){if(n&&n.parentNode)n.remove()})}
         }
         w.__lumenThemeApplied=P.native;

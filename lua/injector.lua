@@ -343,14 +343,96 @@ local function menu_webview_url(url)
   return host == "store.steampowered.com" or host == "steamcommunity.com"
 end
 
-local function build_visible_webview_expr(expr)
+local MAIN_ROUTE_QUERY_EXPR = "(function(){try{"
+  .. "var p='';var u='';"
+  .. "var sw=window.SteamUIStore&&SteamUIStore.WindowStore&&SteamUIStore.WindowStore.SteamUIWindows;"
+  .. "if(sw&&sw[0]&&typeof sw[0].m_locationPathname==='string')p=sw[0].m_locationPathname;"
+  .. "var bm=window.MainWindowBrowserManager;"
+  .. "if(!p&&bm&&bm.m_lastLocation&&typeof bm.m_lastLocation.pathname==='string')p=bm.m_lastLocation.pathname;"
+  .. "if(bm&&typeof bm.m_URL==='string')u=bm.m_URL;"
+  .. "if(!p&&!u)return null;"
+  .. "return JSON.stringify({pathname:p,url:u});"
+  .. "}catch(e){return null;}})()"
+
+function injector.is_browser_route(pathname)
+  if type(pathname) ~= "string" or pathname == "" then return nil end
+  local lower = pathname:lower()
+  if lower == "/browser" or lower:sub(1, 9) == "/browser/" then return true end
+  return false
+end
+
+local function normalize_route_url(url)
+  if type(url) ~= "string" or url == "" then return nil, nil end
+  local clean = url:gsub("#.*$", "")
+  local scheme, host, rest = clean:match("^([%a][%w+.-]*)://([^/%?]+)(.*)$")
+  if not scheme or not host then return nil, nil end
+  scheme, host = scheme:lower(), host:lower()
+  local path, query = rest:match("^([^?]*)([?]?.*)$")
+  path = path or ""
+  if path == "" then path = "/" end
+  if #path > 1 and path:sub(-1) == "/" then path = path:sub(1, -2) end
+  local origin_path = scheme .. "://" .. host .. path
+  local full = (query and query ~= "" and query ~= "?") and (origin_path .. query) or origin_path
+  return full, origin_path
+end
+
+local function route_url_match_score(target_url, active_url)
+  local t_full, t_op = normalize_route_url(target_url)
+  local a_full, a_op = normalize_route_url(active_url)
+  if not t_full or not a_full then return 0 end
+  if t_full == a_full then return 2 end
+  if t_op == a_op then return 1 end
+  return 0
+end
+
+function injector.query_main_window_route(targets, port, evaluate, shared_ws)
+  if type(port) ~= "number" or type(evaluate) ~= "function" then return nil end
+  local ws = shared_ws
+  if not ws then
+    local shared = cdp.find_shared_js_context(targets or {})
+    ws = shared and shared.webSocketDebuggerUrl or nil
+  end
+  if not ws then return nil end
+  local ok, raw = pcall(evaluate, port, ws, MAIN_ROUTE_QUERY_EXPR, 0.25)
+  if not ok or raw == nil then return nil end
+  local info
+  if type(raw) == "table" then
+    info = raw
+  elseif type(raw) == "string" and raw ~= "" then
+    local dec_ok, decoded = pcall(json.decode, raw)
+    if dec_ok and type(decoded) == "table" then info = decoded end
+  end
+  if type(info) ~= "table" then return nil end
+  local pathname = type(info.pathname) == "string" and info.pathname or ""
+  local url = type(info.url) == "string" and info.url or ""
+  if pathname == "" and url == "" then return nil end
+  return {
+    pathname = pathname,
+    url = url,
+    is_browser = injector.is_browser_route(pathname),
+  }
+end
+
+local function build_visible_webview_expr(expr, opts)
   local first_fn, second_fn = tostring(expr or ""):match(
     "^window%.([%w_]+)&&window%.([%w_]+)%(")
   if not first_fn or first_fn ~= second_fn then
     return nil, "invalid menu expression"
   end
+  local extra_check = ""
+  if type(opts) == "table" then
+    if opts.require_viewport then
+      extra_check = extra_check
+        .. "if(typeof window.innerWidth==='number'&&(window.innerWidth<=0||window.innerHeight<=0))return'hidden';"
+    end
+    if opts.require_focus then
+      extra_check = extra_check
+        .. "if(typeof document.hasFocus==='function'&&!document.hasFocus())return'hidden';"
+    end
+  end
   return "(function(){"
     .. "if(document.visibilityState!=='visible'||document.hidden===true)return'hidden';"
+    .. extra_check
     .. "var f=window[" .. json.encode(first_fn) .. "];"
     .. "if(typeof f!=='function')return'unready';"
     .. "try{" .. expr .. ";return'fired';}catch(e){return'error';}})()"
@@ -361,28 +443,65 @@ end
 -- requested menu helper in the SAME Runtime.evaluate call: this removes the
 -- race where the page changes between a visibility check and the actual open.
 --
+-- When `route` is supplied from SharedJSContext:
+--   * Non-browser React routes (e.g. /library/..., /downloads) skip webviews.
+--   * Browser routes (/browser/...) prioritize targets matching route.url and
+--     fall back to focused, non-zero-viewport targets when multiple are visible.
 -- Returns true when the webview handled the call. A nil reason means every
 -- matching webview explicitly reported itself hidden, so the caller may safely
 -- fall back to the shell. Any reason is ambiguous and must fail closed instead
 -- of drawing a split overlay behind a possibly-visible Store page.
-function injector.fire_visible_webview(targets, port, expr, evaluate)
+function injector.fire_visible_webview(targets, port, expr, evaluate, route)
   if type(port) ~= "number" then return false, "unverified port" end
   if type(evaluate) ~= "function" then return false, "no evaluator" end
+  if type(route) == "table" and route.is_browser == false then
+    return false, nil
+  end
 
-  local wrapped, wrap_err = build_visible_webview_expr(expr)
-  if not wrapped then return false, wrap_err end
-  local uncertain
-
-  for _, target in ipairs(targets or {}) do
+  local candidates = {}
+  for idx, target in ipairs(targets or {}) do
     local ws = target.webSocketDebuggerUrl
     if ws and menu_webview_url(target.url) then
-      local ok, status, err = pcall(evaluate, port, ws, wrapped, 0.25)
-      if not ok then err, status = status, nil end
-      if status == "fired" then return true end
-      local gone = err == "closed" or err == "connect failed" or err == "handshake failed"
-      if status ~= "hidden" and not gone and not uncertain then
-        uncertain = tostring(err or status or "no result")
+      local score = (type(route) == "table" and route.url and route.url ~= "")
+        and route_url_match_score(target.url, route.url) or 0
+      candidates[#candidates + 1] = { target = target, ws = ws, score = score, idx = idx }
+    end
+  end
+  if #candidates == 0 then return false, nil end
+
+  local is_browser = type(route) == "table" and route.is_browser == true
+  local has_url_match = false
+  if is_browser then
+    table.sort(candidates, function(a, b)
+      if a.score ~= b.score then return a.score > b.score end
+      return a.idx < b.idx
+    end)
+    has_url_match = candidates[1].score > 0
+  end
+
+  local wrapped, wrap_err = build_visible_webview_expr(expr,
+    is_browser and { require_viewport = true } or nil)
+  if not wrapped then return false, wrap_err end
+
+  if is_browser and not has_url_match and #candidates > 1 then
+    local focused_expr = build_visible_webview_expr(expr,
+      { require_viewport = true, require_focus = true })
+    if focused_expr then
+      for _, c in ipairs(candidates) do
+        local ok, status = pcall(evaluate, port, c.ws, focused_expr, 0.25)
+        if ok and status == "fired" then return true end
       end
+    end
+  end
+
+  local uncertain
+  for _, c in ipairs(candidates) do
+    local ok, status, err = pcall(evaluate, port, c.ws, wrapped, 0.25)
+    if not ok then err, status = status, nil end
+    if status == "fired" then return true end
+    local gone = err == "closed" or err == "connect failed" or err == "handshake failed"
+    if status ~= "hidden" and not gone and not uncertain then
+      uncertain = tostring(err or status or "no result")
     end
   end
   return false, uncertain
@@ -2569,10 +2688,44 @@ function State:_fire_on_top(expr, deps)
 
   local port = get_port()
   if not port then return false, "no_port" end
+
+  -- Authoritatively check the main window's active route via SharedJSContext.
+  -- Background Store/Community webviews in Steam CEF often keep reporting
+  -- visibilityState === 'visible' even while the user is on a React route
+  -- (e.g. /library/..., /downloads, /console, /media).
+  local shared_ws
+  for _, conn in pairs(self.conns) do
+    if conn.sock and conn.title == "SharedJSContext" then
+      shared_ws = conn.ws_url
+      break
+    end
+  end
+  local route = deps.route
+  if route == nil then
+    route = injector.query_main_window_route(targets, port, evaluate, shared_ws)
+  end
+
+  local function fire_shell()
+    local shell_fired = false
+    for _, conn in pairs(self.conns) do
+      local u = conn.url or ""
+      if conn.sock and (injector.is_menu_shell_title(conn.title)
+          or u:find("browserType=4", 1, true)) then
+        shell_fired = fire(conn) or shell_fired
+      end
+    end
+    return shell_fired, shell_fired and "shell" or nil
+  end
+
+  if type(route) == "table" and route.is_browser == false then
+    self:_sync_shell_webview_flag(false)
+    return fire_shell()
+  end
+
   local fired, uncertain = injector.fire_visible_webview(
-    targets, port, expr, evaluate)
+    targets, port, expr, evaluate, route)
   if fired then return true, "webview" end
-  if uncertain then
+  if uncertain and not (type(route) == "table" and route.is_browser == true) then
     log("top-surface relay deferred: " .. uncertain)
     return false, "uncertain"
   end
@@ -2595,17 +2748,9 @@ function State:_fire_on_top(expr, deps)
     end
   end
 
-  -- Every Store/Community/browser target explicitly reported itself hidden:
-  -- the content is in the shell window itself.
-  local shell_fired = false
-  for _, conn in pairs(self.conns) do
-    local u = conn.url or ""
-    if conn.sock and (injector.is_menu_shell_title(conn.title)
-        or u:find("browserType=4", 1, true)) then
-      shell_fired = fire(conn) or shell_fired
-    end
-  end
-  return shell_fired, shell_fired and "shell" or nil
+  -- Every Store/Community/browser target reported hidden (or on /browser/...
+  -- no matching webview accepted the overlay): fall back to the Steam shell.
+  return fire_shell()
 end
 
 function State:has_visible_webview()

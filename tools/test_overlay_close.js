@@ -36,6 +36,7 @@ function harness(opts) {
   const window = {
     __lumenShellTarget: opts.shellTarget,
     __lumenWebviewVisible: opts.webviewVisible,
+    opener: opts.opener,
     Millennium: {
       callServerMethod(plugin, fn, args) {
         // A relay that never settles stands in for the blocked sidecar loop, and
@@ -143,13 +144,31 @@ async function main() {
 
   // When a Store/Community webview is known to be visible on top, the shell
   // must NOT open locally behind it — wait for the sidecar relay instead.
-  const store = harness({ initialOpen: false, shellTarget: true, webviewVisible: true, withOpenOverlay: true });
+  const store = harness({
+    initialOpen: false, shellTarget: true, webviewVisible: true, withOpenOverlay: true,
+    opener: { SteamUIStore: { WindowStore: { SteamUIWindows: [{ m_locationPathname: "/browser/" }] } } },
+  });
   store.api.requestOpen();
   assert.strictEqual(store.isOpen(), false,
     "shell does not open optimistically behind a visible Store/Community webview");
   assert.strictEqual(store.openCalls(), 0);
   assert.deepStrictEqual(store.names(), ["__lumenOpen"]);
   assert.strictEqual(Boolean(store.relays[0].args && store.relays[0].args.optimistic), false);
+
+  // When the main window has navigated to a React route (/library/app/...) even
+  // while a background Store webview left __lumenWebviewVisible=true, requestOpen()
+  // clears the stale flag and opens locally in the Steam shell immediately.
+  const library = harness({
+    initialOpen: false, shellTarget: true, webviewVisible: true, withOpenOverlay: true,
+    opener: { SteamUIStore: { WindowStore: { SteamUIWindows: [{ m_locationPathname: "/library/app/1868140" }] } } },
+  });
+  library.api.requestOpen();
+  assert.strictEqual(library.window.__lumenWebviewVisible, false,
+    "React route clears stale __lumenWebviewVisible flag");
+  assert.strictEqual(library.isOpen(), true,
+    "shell opens overlay immediately on React route despite stale webview flag");
+  assert.strictEqual(library.relays[0].args && library.relays[0].args.optimistic, true,
+    "optimistic flag is sent when React route opens locally in shell");
 
   console.log("ok   the X closes the window instantly, and relays never wedge or pile up");
 }

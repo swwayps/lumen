@@ -1278,6 +1278,158 @@ do
     assert_true(sig3 ~= sig2, "lua_dir_signature changes when a menu/*.js file changes")
     fs.remove_all(tmp)
   end
+
+  -- Fix 3: Authoritative route-aware overlay routing via SharedJSContext.
+  -- 1) Main window on React route (/library/app/1868140) while a background
+  --    store.steampowered.com webview reports visible -> overlay MUST open in
+  --    Steam shell, MUST NOT target the background webview, and MUST NOT close
+  --    the optimistic shell overlay.
+  do
+    local s = injector.new({ channels = {}, registry = {} })
+    local shared_ws = "ws://localhost:8080/devtools/page/shared-route"
+    local store_ws = "ws://localhost:8080/devtools/page/bg-store"
+    local shell_ws = "ws://localhost:8080/devtools/page/shell-react"
+    local shared_sock, shell_sock = fake_sock(), fake_sock()
+    s.conns[shared_ws] = {
+      ws_url = shared_ws, title = "SharedJSContext",
+      url = "https://steamloopback.host/index.html",
+      sock = shared_sock, session = cdp.new_session(),
+    }
+    s.conns[shell_ws] = {
+      ws_url = shell_ws, title = "Steam", url = "about:blank?browserType=4",
+      browser_target = false, injected = true,
+      sock = shell_sock, session = cdp.new_session(),
+    }
+    s:set_view_visibility(store_ws, true)
+    local probed_store = false
+    local closed_shell = false
+    local synced_webview_flag = nil
+    local orig_close = s._close_shell_overlay
+    s._close_shell_overlay = function(...)
+      closed_shell = true
+      return orig_close(...)
+    end
+    local orig_sync = s._sync_shell_webview_flag
+    s._sync_shell_webview_flag = function(self_arg, val)
+      synced_webview_flag = val
+      return orig_sync(self_arg, val)
+    end
+    local targets = {
+      { title = "SharedJSContext", url = "https://steamloopback.host/index.html",
+        webSocketDebuggerUrl = shared_ws },
+      { title = "Welcome to Steam", url = "https://store.steampowered.com/",
+        webSocketDebuggerUrl = store_ws },
+    }
+    local ok, reason = s:_fire_on_top("window.__lumenOpenOverlay&&window.__lumenOpenOverlay()", {
+      list_targets = function() return targets end,
+      get_port = function() return 8080 end,
+      evaluate = function(_, ws)
+        if ws == shared_ws then
+          return '{"pathname":"/library/app/1868140","url":"https://store.steampowered.com/"}'
+        end
+        if ws == store_ws then
+          probed_store = true
+          return "fired"
+        end
+        return "hidden"
+      end,
+    })
+    assert_true(ok == true and reason == "shell",
+      "React route (/library/app/1868140) routes overlay directly to Steam shell")
+    assert_true(not probed_store,
+      "background Store webview is never probed or fired while on a React route")
+    assert_true(not closed_shell,
+      "shell overlay is never closed when routing to a React page")
+    assert_true(synced_webview_flag == false and #shell_sock.sent == 2,
+      "React route syncs __lumenWebviewVisible=false and opens overlay in shell")
+  end
+
+  -- 2) Main window on /browser/ with active MainWindowBrowserManager.m_URL and
+  --    two visible webviews -> overlay MUST target the matching URL webview.
+  do
+    local s = injector.new({ channels = {}, registry = {} })
+    local shared_ws = "ws://localhost:8080/devtools/page/shared-browser"
+    local store_ws = "ws://localhost:8080/devtools/page/store-bg"
+    local comm_ws = "ws://localhost:8080/devtools/page/comm-active"
+    local shell_ws = "ws://localhost:8080/devtools/page/shell-browser"
+    local shared_sock, shell_sock = fake_sock(), fake_sock()
+    s.conns[shared_ws] = {
+      ws_url = shared_ws, title = "SharedJSContext",
+      url = "https://steamloopback.host/index.html",
+      sock = shared_sock, session = cdp.new_session(),
+    }
+    s.conns[shell_ws] = {
+      ws_url = shell_ws, title = "Steam", url = "about:blank?browserType=4",
+      browser_target = false, injected = true,
+      sock = shell_sock, session = cdp.new_session(),
+    }
+    local targets = {
+      { title = "SharedJSContext", url = "https://steamloopback.host/index.html",
+        webSocketDebuggerUrl = shared_ws },
+      { title = "Welcome to Steam", url = "https://store.steampowered.com/",
+        webSocketDebuggerUrl = store_ws },
+      { title = "Steam Community", url = "https://steamcommunity.com/app/1868140?tab=news",
+        webSocketDebuggerUrl = comm_ws },
+    }
+    local fired_ws = nil
+    local probe_order = {}
+    local ok, reason = s:_fire_on_top("window.__lumenOpenOverlay&&window.__lumenOpenOverlay()", {
+      list_targets = function() return targets end,
+      get_port = function() return 8080 end,
+      evaluate = function(_, ws)
+        if ws == shared_ws then
+          return '{"pathname":"/browser/","url":"https://steamcommunity.com/app/1868140/"}'
+        end
+        probe_order[#probe_order + 1] = ws
+        fired_ws = ws
+        return "fired"
+      end,
+    })
+    assert_true(ok == true and reason == "webview" and fired_ws == comm_ws,
+      "browser route with two visible webviews targets the one matching MainWindowBrowserManager.m_URL")
+    assert_true(#probe_order == 1 and probe_order[1] == comm_ws,
+      "matching URL webview is probed first before background Store webview")
+    assert_true(#shell_sock.sent == 0,
+      "shell is not opened when the matching browser webview accepts the overlay")
+  end
+
+  -- 3) Main window on /browser/ when no webview accepts/fires the overlay ->
+  --    fall back immediately to opening in the Steam shell.
+  do
+    local s = injector.new({ channels = {}, registry = {} })
+    local shared_ws = "ws://localhost:8080/devtools/page/shared-fallback"
+    local store_ws = "ws://localhost:8080/devtools/page/store-unready"
+    local shell_ws = "ws://localhost:8080/devtools/page/shell-fallback"
+    local shared_sock, shell_sock = fake_sock(), fake_sock()
+    s.conns[shared_ws] = {
+      ws_url = shared_ws, title = "SharedJSContext",
+      url = "https://steamloopback.host/index.html",
+      sock = shared_sock, session = cdp.new_session(),
+    }
+    s.conns[shell_ws] = {
+      ws_url = shell_ws, title = "Steam", url = "about:blank?browserType=4",
+      browser_target = false, injected = true,
+      sock = shell_sock, session = cdp.new_session(),
+    }
+    local targets = {
+      { title = "SharedJSContext", url = "https://steamloopback.host/index.html",
+        webSocketDebuggerUrl = shared_ws },
+      { title = "Welcome to Steam", url = "https://store.steampowered.com/",
+        webSocketDebuggerUrl = store_ws },
+    }
+    local ok, reason = s:_fire_on_top("window.__lumenOpenOverlay&&window.__lumenOpenOverlay()", {
+      list_targets = function() return targets end,
+      get_port = function() return 8080 end,
+      evaluate = function(_, ws)
+        if ws == shared_ws then
+          return '{"pathname":"/browser/","url":"https://store.steampowered.com/"}'
+        end
+        return "unready"
+      end,
+    })
+    assert_true(ok == true and reason == "shell" and #shell_sock.sent == 1,
+      "on /browser/ when no webview fires, overlay falls back immediately to Steam shell")
+  end
 end
 
 print("test_inject: ALL PASS")

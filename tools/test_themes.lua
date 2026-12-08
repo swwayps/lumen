@@ -228,18 +228,19 @@ do
     "theme cleanup preserves the prepaint guard in both full and popup bootstraps")
   assert(runtime.popup_hook:find("createflags=4538378", 1, true),
     "a context-menu document remains guarded before Steam assigns its body classes")
-  assert(runtime.popup_hook:find("body{background:#123}", 1, true),
-    "popup hook carries compiled CSS synchronously instead of a dead virtual link")
+  assert(not runtime.popup_hook:find("body{background:#123}", 1, true),
+    "popup hook serves file-backed CSS via shared <link> instead of inlining full CSS bodies")
   assert(runtime.popup_asset_root == dir,
     "native preload exposes the active theme directory as its local asset root")
   assert(not runtime.popup_hook:find("data:font\\/woff2;base64", 1, true)
       and not runtime.popup_hook:find(b64.encode("fixture-font"), 1, true)
       and not runtime.popup_hook:find(b64.encode(large_font_bytes):sub(1, 128), 1, true),
     "popup hook never embeds font binaries into its parser-blocking bootstrap")
-  assert(runtime.popup_hook:find("fonts\\/fixture.woff2?lumen-theme=Fixture%3Atest", 1, true)
-      and runtime.popup_hook:find("fonts\\/fixture.woff?lumen-theme=Fixture%3Atest", 1, true)
-      and runtime.popup_hook:find("fonts\\/large.woff2?lumen-theme=Fixture%3Atest", 1, true),
-    "popup CSS loads every theme asset from the same-origin native asset mount")
+  assert(runtime.popup_hook:find(json.encode("https://steamloopback.host/lumen-theme-assets/libraryroot.custom.css?lumen-theme=Fixture%3Atest"), 1, true)
+      and runtime.popup_hook:find(json.encode("https://steamloopback.host/lumen-theme-assets/colors.css?lumen-theme=Fixture%3Atest"), 1, true),
+    "popup CSS loads file-backed stylesheets from the same-origin native asset mount")
+  assert(runtime.popup_hook:find("--arbitrary-surface:#334455;", 1, true),
+    "generated inline :root overrides remain inlined as <style> in popup hook")
   assert(not runtime.popup_hook:find("lumen-theme.local/Fixture/test/fonts/fixture.woff2", 1, true),
     "pre-login assets never depend on the later CDP virtual provider")
   local cdp_fallback = assert(engine.build({enabled=true,allow_javascript=true,
@@ -311,7 +312,7 @@ do
   shared_css:close()
   local shared_runtime = assert(engine.build({enabled=true,allow_javascript=true,
     active="SharedPath",preferences={},origins={SharedPath={commit="test"}}}, root))
-  assert(shared_runtime.popup_hook:find("shared%-path%-marker"),
+  assert(shared_runtime.popup_hook:find(json.encode("https://steamloopback.host/lumen-theme-assets/shared.css?lumen-theme=SharedPath%3Atest"), 1, true),
     "a RootColors file reused by Steam-WebKit remains available to native popups")
   fs.remove_all(root)
 end
@@ -519,6 +520,66 @@ do
   assert(rt1.popup_guard_hook:find("origGet", 1, true)
       and rt1.popup_guard_hook:find("origSet", 1, true),
     "popup prepaint guard chains existing g_PopupManager accessors instead of clobbering popup_hook")
+  assert(rt1.popup_hook:find("var pendingLink=hasPendingLink||", 1, true),
+    "popup hook keeps stale nodes while any non-stale <link> stylesheet is still loading across repeated patch calls")
+  fs.remove_all(root)
+end
+
+-- Regression: multi-file @import CSS themes and subdirectory paths with spaces/
+-- special characters must keep lumen-theme-runtime.js tiny (a few KB) by serving
+-- file-backed popup CSS via shared <link rel="stylesheet"> URLs under
+-- https://steamloopback.host/lumen-theme-assets/, while generated :root overrides
+-- remain inline <style>.
+do
+  local root = "/tmp/lumen-theme-link-popup-" .. tostring(os.time())
+  local dir = root .. "/HeavyTheme"
+  fs.create_directories(dir .. "/sub dir/parts")
+  local mf = assert(io.open(dir .. "/skin.json", "w"))
+  mf:write(json.encode({
+    name="Heavy Theme", author="A", description="D",
+    Patches={{ MatchRegexString="^Steam$", TargetCss="sub dir/entry (1)+v2.css" }},
+    RootColors="colors.css",
+    Conditions={
+      Radius={ default=12, slider={ cssVariable="--panel-radius", min=0, max=24, unit="px" } },
+    },
+  }))
+  mf:close()
+  local entry = assert(io.open(dir .. "/sub dir/entry (1)+v2.css", "w"))
+  entry:write('@import "./parts/big.css";\n.entry-marker{opacity:1}\n')
+  entry:close()
+  local big = assert(io.open(dir .. "/sub dir/parts/big.css", "w"))
+  big:write(string.rep(".heavy-rule-marker{color:#123456;background:#654321;}\n", 4000))
+  big:close()
+  local colors = assert(io.open(dir .. "/colors.css", "w"))
+  colors:write(":root{--accent:#112233;}")
+  colors:close()
+
+  local rt = assert(engine.build({
+    enabled=true, allow_javascript=true, active="HeavyTheme",
+    preferences={ HeavyTheme={ __rootcolors={ accent="#abcdef" }, Radius=14 } },
+    origins={ HeavyTheme={ commit="rev42" } },
+  }, root))
+  assert(#rt.popup_hook < 16384,
+    "popup_hook (lumen-theme-runtime.js) stays a few KB instead of bundling megabytes of CSS: got " .. tostring(#rt.popup_hook))
+  assert(rt.popup_hook:find(json.encode("https://steamloopback.host/lumen-theme-assets/sub%20dir/entry%20%281%29%2Bv2.css?lumen-theme=HeavyTheme%3Arev42"), 1, true),
+    "subdirectory and special-character CSS paths are safely URL-encoded under lumen-theme-assets/")
+  assert(rt.popup_hook:find(json.encode("https://steamloopback.host/lumen-theme-assets/colors.css?lumen-theme=HeavyTheme%3Arev42"), 1, true),
+    "RootColors file is served as a shared <link> stylesheet")
+  assert(not rt.popup_hook:find("heavy-rule-marker", 1, true)
+      and not rt.popup_hook:find("entry-marker", 1, true),
+    "imported and entry file-backed CSS bodies are not inlined into popup_hook")
+  assert(rt.popup_hook:find("--accent:#abcdef;", 1, true)
+      and rt.popup_hook:find("--panel-radius:14px;", 1, true),
+    "generated :root color and slider overrides still inject inline as <style>")
+
+  -- Fallback when native_preload mount is unavailable still inlines compiled CSS.
+  local fallback_rt = assert(engine.build({
+    enabled=true, allow_javascript=true, active="HeavyTheme",
+    preferences={ HeavyTheme={ __rootcolors={ accent="#abcdef" } } },
+    origins={ HeavyTheme={ commit="rev42" } },
+  }, root, { native_preload = false }))
+  assert(fallback_rt.popup_hook:find("heavy-rule-marker", 1, true),
+    "native_preload=false fallback still bundles CSS inline when mount is unavailable")
   fs.remove_all(root)
 end
 

@@ -64,9 +64,11 @@
   // the native titlebar only as a source of geometry. This layer never catches
   // input itself; only the Lumen button does.
   var ACCESS_LAYER_ID = "lumen-access-layer";
+  var FALLBACK_POSITION_DEBOUNCE_MS = 180;
   var fallbackHost = null;
   var fallbackHeaderRoot = null;
   var lastFallbackHost = null;
+  var lastFallbackHostRect = null;
   var fallbackMutationObserver = null;
   var fallbackResizeObserver = null;
   var fallbackPositionTimer = null;
@@ -233,6 +235,7 @@
     if (wasFallback) {
       fallbackHost = null;
       fallbackHeaderRoot = null;
+      lastFallbackHostRect = null;
       var layer = document.getElementById(ACCESS_LAYER_ID);
       if (layer && (!layer.children || layer.children.length === 0)) layer.remove();
     }
@@ -621,10 +624,14 @@
     }
 
     // Pass 1: strict — zero bounding-box collision AND live elementFromPoint clear.
+    var refNode = activeHost || activeRoot;
     for (var i = 0; i < candidates.length; i++) {
       var cand = candidates[i];
       if (overlapsAnyControl(cand.left, cand.top, cand.size, controls, 2)) continue;
-      if (fallbackPositionSafe(btn, activeHost, cand.left, cand.top, cand.size)) return true;
+      if (fallbackPositionSafe(btn, activeHost, cand.left, cand.top, cand.size)) {
+        lastFallbackHostRect = snapshotRect(refNode);
+        return true;
+      }
     }
 
     // Pass 1b: bounded scan inside host when an unmeasured fixed control covers
@@ -634,7 +641,10 @@
       var scanMax = Math.min(maxBoundRight - defaultBox.size, Math.round(geom.hostRect.right - defaultBox.size - 4));
       for (var left = scanMax; left >= scanMin; left -= 8) {
         if (overlapsAnyControl(left, defaultBox.top, defaultBox.size, controls, 2)) continue;
-        if (fallbackPositionSafe(btn, activeHost, left, defaultBox.top, defaultBox.size)) return true;
+        if (fallbackPositionSafe(btn, activeHost, left, defaultBox.top, defaultBox.size)) {
+          lastFallbackHostRect = snapshotRect(refNode);
+          return true;
+        }
       }
     }
 
@@ -645,13 +655,57 @@
       var c2 = candidates[j];
       if (!overlapsAnyControl(c2.left, c2.top, c2.size, controls, 2)) {
         setFallbackPosition(btn, c2.left, c2.top, c2.size);
+        lastFallbackHostRect = snapshotRect(refNode);
         return false;
       }
     }
 
     var finalLeft = candidates.length ? candidates[0].left : Math.max(minBoundLeft, maxBoundRight - defaultBox.size);
     setFallbackPosition(btn, finalLeft, defaultBox.top, defaultBox.size);
+    lastFallbackHostRect = snapshotRect(refNode);
     return false;
+  }
+
+  function snapshotRect(node) {
+    if (!node || typeof node.getBoundingClientRect !== "function") return null;
+    var r = node.getBoundingClientRect();
+    if (!r || r.width <= 0 || r.height <= 0) return null;
+    return { left: r.left, top: r.top, right: r.right, bottom: r.bottom, width: r.width, height: r.height };
+  }
+
+  function rectShifted(prev, cur) {
+    if (!prev && !cur) return false;
+    if (!prev || !cur) return true;
+    return Math.abs(prev.left - cur.left) > 1 ||
+      Math.abs(prev.top - cur.top) > 1 ||
+      Math.abs(prev.width - cur.width) > 1 ||
+      Math.abs(prev.height - cur.height) > 1;
+  }
+
+  function fallbackFastPathHealthy(btn, host, headerRoot) {
+    if (!btn || !nodeIsConnected(btn)) return false;
+    var cs = safeComputedStyle(btn);
+    if (cs) {
+      if (cs.display === "none" || cs.visibility === "hidden") return false;
+      var op = cs.opacity === "" || cs.opacity == null ? 1 : Number(cs.opacity);
+      if (op <= 0) return false;
+    }
+    var rect = typeof btn.getBoundingClientRect === "function" ? btn.getBoundingClientRect() : null;
+    if (!rect || rect.width <= 0 || rect.height <= 0) return false;
+    var vpW = viewportWidth(), vpH = viewportHeight();
+    if (rect.left < 0 || rect.top < 0 || (vpW > 0 && rect.right > vpW) || (vpH > 0 && rect.bottom > vpH))
+      return false;
+    var activeHost = (host && nodeIsConnected(host)) ? host : null;
+    var activeRoot = (headerRoot && nodeIsConnected(headerRoot)) ? headerRoot :
+      (activeHost && activeHost.parentElement ? activeHost.parentElement : null);
+    var refNode = activeHost || activeRoot;
+    if (refNode && rectShifted(lastFallbackHostRect, snapshotRect(refNode))) return false;
+    if (document.elementFromPoint) {
+      var hit = document.elementFromPoint(rect.left + rect.width / 2,
+                                          rect.top + rect.height / 2);
+      if (hit !== btn && !(btn.contains && btn.contains(hit))) return false;
+    }
+    return true;
   }
 
   function currentFallbackPositionSafe(btn, host) {
@@ -674,7 +728,7 @@
       var btn = document.getElementById(BTN_ID);
       if (btn && btn.classList.contains("lumen-fallback") && (fallbackHost || fallbackHeaderRoot))
         placeFallbackButton(btn, fallbackHost, fallbackHeaderRoot);
-    }, 16);
+    }, FALLBACK_POSITION_DEBOUNCE_MS);
   }
 
   function watchFallbackHost(host, headerRoot) {
@@ -684,17 +738,20 @@
     fallbackHeaderRoot = root;
     fallbackMutationObserver = new MutationObserver(scheduleFallbackPosition);
     try {
+      // Omit "style" from attributeFilter so themes updating CSS custom
+      // properties or inline styles on pointermove never thrash layout.
       fallbackMutationObserver.observe(root, {
         childList: true, subtree: true, attributes: true,
-        attributeFilter: ["class", "style", "hidden"]
+        attributeFilter: ["class", "hidden"]
       });
     } catch (e) {}
     if (typeof ResizeObserver !== "undefined") {
       try {
         fallbackResizeObserver = new ResizeObserver(scheduleFallbackPosition);
-        if (host) fallbackResizeObserver.observe(host);
+        fallbackResizeObserver.observe(root);
+        if (host && host !== root) fallbackResizeObserver.observe(host);
         Array.from(root.children || []).forEach(function (node) {
-          fallbackResizeObserver.observe(node);
+          if (node !== host && node !== root) fallbackResizeObserver.observe(node);
         });
       } catch (e) {
         if (fallbackResizeObserver) fallbackResizeObserver.disconnect();
@@ -844,6 +901,7 @@
     if (accessWatchdogStarted) return;
     accessWatchdogStarted = true;
     function checkAccess() {
+      syncShellWebviewFlagFromRoute();
       var btn = document.getElementById(BTN_ID);
       var obstructed = false;
       // Our full-screen overlay intentionally sits above the native button.
@@ -870,9 +928,15 @@
         setTimeout(checkAccess, 2000);
         return;
       }
-      if (btn && btn.classList.contains("lumen-fallback") && (fallbackHost || fallbackHeaderRoot) &&
-          !currentFallbackPositionSafe(btn, fallbackHost)) {
-        placeFallbackButton(btn, fallbackHost, fallbackHeaderRoot);
+      if (btn && btn.classList.contains("lumen-fallback") && (fallbackHost || fallbackHeaderRoot)) {
+        if (fallbackResizeObserver && fallbackFastPathHealthy(btn, fallbackHost, fallbackHeaderRoot)) {
+          missingChecks = 0;
+          setTimeout(checkAccess, 2000);
+          return;
+        }
+        if (!currentFallbackPositionSafe(btn, fallbackHost)) {
+          placeFallbackButton(btn, fallbackHost, fallbackHeaderRoot);
+        }
       }
       if (btn) {
         // A native Help-side anchor remains where it was selected for this
