@@ -147,6 +147,9 @@ function cdp.route_targets(targets, channels)
         if t.webSocketDebuggerUrl and (t.type == nil or t.type == "page") then
           local match = ch.all or (ch.titles and t.title and ch.titles[t.title])
             or title_pattern_match(t.title, ch.title_patterns)
+          if not match and ch.origins then
+            match = cdp.origin_matches(t.url, ch.origins)
+          end
           if not match and t.url and ch.urls then
             for _, frag in ipairs(ch.urls) do
               if t.url:find(frag, 1, true) then match = true; break end

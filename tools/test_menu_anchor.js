@@ -738,4 +738,56 @@ if (!ownOverlay.native) {
 }
 console.log("ok   [own overlay]: Lumen overlay does not trigger its own fallback");
 
+// Custom theme fallback styling must blend cleanly (adaptive palette + rounded
+// pill/circle, never the old harsh opaque dark-grey square box), and when a
+// full-width custom header covers the spacer, placement must prefer the
+// rightmost non-overlapping slot instead of slamming against minLeft.
+function runFallbackHeaderOverlayPlacement(labels) {
+  const { root, head, body, spacer } = buildShell(labels);
+  const doc = makeDocument(root, head, body);
+  const fullHeader = new El("div");
+  doc.elementFromPoint = () => fullHeader;
+  const ctx = {
+    window: { __lumenConfiguredTheme: "custom-header-theme" },
+    document: doc,
+    location: { hostname: "steamloopback.host" },
+    navigator: { language: "en" },
+    console: { log() {} },
+    setTimeout: () => 0,
+    clearTimeout: () => {},
+    getComputedStyle: () => ({
+      display: "flex", visibility: "visible", opacity: "1",
+      backgroundColor: "rgb(20, 20, 20)", getPropertyValue: () => "",
+    }),
+    MutationObserver: class { observe() {} disconnect() {} },
+  };
+  vm.createContext(ctx);
+  vm.runInContext(SOURCE, ctx, { filename: "lumen_menu.js" });
+  const btn = findById(root, "lumen-moon-btn");
+  const style = findById(root, "lumen-menu-styles");
+  const rect = btn && btn.getBoundingClientRect();
+  return {
+    btn,
+    rect,
+    spacerRect: spacer.getBoundingClientRect(),
+    css: style ? style.textContent : "",
+  };
+}
+const headerFallback = runFallbackHeaderOverlayPlacement(PT);
+if (!headerFallback.btn || !headerFallback.btn.classList.contains("lumen-fallback")) {
+  console.error("FAIL [fallback style]: custom theme did not render fallback button");
+  process.exit(1);
+}
+if (headerFallback.css.indexOf("rgba(28,31,37,.98)") >= 0 ||
+    headerFallback.css.indexOf("border-radius:999px!important") < 0 ||
+    headerFallback.css.indexOf("--lumen-theme-raised") < 0) {
+  console.error("FAIL [fallback style]: fallback button CSS did not use adaptive rounded styling");
+  process.exit(1);
+}
+if (!headerFallback.rect || headerFallback.rect.left <= headerFallback.spacerRect.left + 8) {
+  console.error("FAIL [fallback header]: fallback slammed against minLeft under full-width header overlay");
+  process.exit(1);
+}
+console.log("ok   [fallback header]: adaptive rounded fallback avoids minLeft under custom headers");
+
 console.log("\nall ok");

@@ -1117,6 +1117,73 @@ do
     assert_true(conn:drain() == true and called == 1,
       "__lumenChangelog control binding invokes manager:broadcast_changelog")
   end
+
+  -- Early Store/Community webkit_early_js routing and target recognition.
+  do
+    local targets = {
+      { title = "Welcome to Steam", url = "https://store.steampowered.com/",
+        type = "page", webSocketDebuggerUrl = "ws://localhost:8080/devtools/page/store1" },
+      { title = "Steam Community", url = "https://steamcommunity.com/home",
+        type = "page", webSocketDebuggerUrl = "ws://localhost:8080/devtools/page/comm1" },
+      { title = "SharedJSContext", url = "https://steamloopback.host/index.html",
+        type = "page", webSocketDebuggerUrl = "ws://localhost:8080/devtools/page/shared1" },
+    }
+    local early_channels = {
+      {
+        titles = { ["Welcome to Steam"] = true },
+        origins = { { host = "store.steampowered.com" },
+                    { host = "steamcommunity.com" } },
+        compose = true, early = true, browser = true,
+        assets = { polyfill = nil, css = {}, js = {}, webkit_early_js = "/*early*/" },
+      },
+    }
+    local routed = cdp.route_targets(targets, early_channels)
+    assert_true(#routed == 2,
+      "early compose channel with origins matches Store and Community targets only")
+    assert_true(routed[1].assets.webkit_early_js == "/*early*/"
+        and routed[2].assets.webkit_early_js == "/*early*/",
+      "early Store/Community routes carry webkit_early_js")
+
+    local s = injector.new({ channels = {}, registry = {} })
+    local welcome_conn = injector._new_conn({
+      title = "Welcome to Steam", url = "about:blank",
+      webSocketDebuggerUrl = "ws://localhost:8080/devtools/page/welcome",
+    }, { webkit_early_js = "/*early*/" }, {}, s, false, false, true)
+    local shared_conn = injector._new_conn({
+      title = "SharedJSContext", url = "https://steamloopback.host/index.html",
+      webSocketDebuggerUrl = "ws://localhost:8080/devtools/page/shared2",
+    }, { webkit_early_js = "/*early*/" }, {}, s, false, false, true)
+    assert_true(welcome_conn:_is_remote_webkit_target() == true,
+      "Welcome to Steam is treated as a remote webkit target")
+    assert_true(shared_conn:_is_remote_webkit_target() == false,
+      "SharedJSContext is not treated as a remote webkit target")
+  end
+
+  -- Stale on-disk Lua detection across Steam restarts (loop.lua_dir_signature).
+  do
+    local loop = require("loop")
+    local fs = require("fs")
+    local tmp = "/tmp/lumen-lua-sig-" .. tostring(os.time()) .. "-" .. tostring(math.random(100000))
+    fs.create_directories(tmp .. "/menu")
+    local function write_txt(p, body)
+      local fh = assert(io.open(p, "w"))
+      fh:write(body)
+      fh:close()
+    end
+    write_txt(tmp .. "/boot.lua", "-- v1")
+    write_txt(tmp .. "/menu/01-core.js", "// v1")
+    local sig1 = loop.lua_dir_signature(tmp)
+    assert_true(type(sig1) == "string" and sig1:find("boot.lua=", 1, true)
+        and sig1:find("menu/01-core.js=", 1, true),
+      "lua_dir_signature snapshots both *.lua and menu/*.js files")
+    write_txt(tmp .. "/boot.lua", "-- v2 updated")
+    local sig2 = loop.lua_dir_signature(tmp)
+    assert_true(sig2 ~= sig1, "lua_dir_signature changes when a *.lua file changes")
+    write_txt(tmp .. "/menu/01-core.js", "// v2 updated menu fragment")
+    local sig3 = loop.lua_dir_signature(tmp)
+    assert_true(sig3 ~= sig2, "lua_dir_signature changes when a menu/*.js file changes")
+    fs.remove_all(tmp)
+  end
 end
 
 print("test_inject: ALL PASS")

@@ -7,12 +7,39 @@ local lifecycle = require("lifecycle")
 local proc = require("proc")
 local webhelperwatch = require("webhelperwatch")
 local deskcover = require("deskcover")
+local lfs_ok, lfs = pcall(require, "lfs")
 
 local loop = {}
 
 local function log(msg)
   io.stderr:write(os.date("!%H:%M:%S ") .. "[lumen] " .. msg .. "\n")
   io.stderr:flush()
+end
+
+-- Snapshot mtimes and sizes of all *.lua and menu/*.js files in `lua_dir`.
+-- Used across Steam restarts so a sidecar that survived inside lifecycle's
+-- grace window exits cleanly whenever on-disk Lumen files were updated.
+function loop.lua_dir_signature(lua_dir)
+  if not lfs_ok or type(lua_dir) ~= "string" or lua_dir == "" then return nil end
+  local entries = {}
+  local function scan(dir, prefix, pattern)
+    local ok, iter, state = pcall(lfs.dir, dir)
+    if not ok then return false end
+    for name in iter, state do
+      if name:match(pattern) then
+        local attr = lfs.attributes(dir .. "/" .. name)
+        if attr and attr.mode == "file" then
+          entries[#entries + 1] = prefix .. name .. "="
+            .. tostring(attr.modification or 0) .. ":" .. tostring(attr.size or 0)
+        end
+      end
+    end
+    return true
+  end
+  if not scan(lua_dir, "", "%.lua$") then return nil end
+  scan(lua_dir .. "/menu", "menu/", "%.js$")
+  table.sort(entries)
+  return table.concat(entries, "\n")
 end
 
 -- run{ registry=, build_assets=, targets=, target_origins=, channels= }
@@ -36,6 +63,8 @@ function loop.run(opts)
   -- (grace window). Liveness = the main `steam` client process in /proc.
   local watcher = lifecycle.new_watcher()
   local webhelper_watcher = webhelperwatch.new()
+  local lua_dir = opts.lua_dir or os.getenv("LUMEN_LUA_DIR")
+  local boot_lua_sig = lua_dir and loop.lua_dir_signature(lua_dir) or nil
   local CHECK_EVERY = 3          -- seconds between /proc liveness checks
   local next_check = 0
   -- Re-assert user-owned desktop coverage when the autostart entry appears or
@@ -76,6 +105,14 @@ function loop.run(opts)
         watcher:should_exit(now, steam_alive)
       if steam_returned then
         webhelper_watcher:reset_session()
+        if boot_lua_sig then
+          local current_sig = loop.lua_dir_signature(lua_dir)
+          if current_sig and current_sig ~= boot_lua_sig then
+            log("on-disk Lua files changed across Steam restart -> exiting for fresh sidecar")
+            if type(opts.on_exit) == "function" then pcall(opts.on_exit) end
+            os.exit(0)
+          end
+        end
       end
       if webhelper_watcher:observe(
           proc.is_alive("steamwebhelper"), steam_alive) then

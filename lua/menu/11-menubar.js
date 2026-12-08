@@ -248,6 +248,7 @@
     var top = rect.top + Math.max(0, (rect.height - size) / 2);
     var candidates = [maxLeft];
     var parent = host.parentElement;
+    var siblingRects = [];
 
     // Fixed/absolute controls can visually overlap the flex spacer without
     // affecting its layout. Their actual edges are useful fast candidates;
@@ -258,6 +259,7 @@
         var other = node.getBoundingClientRect();
         if (!other || other.width <= 0 || other.height <= 0 ||
             other.bottom <= top || other.top >= top + size) return;
+        siblingRects.push(other);
         candidates.push(other.left - size - gap, other.right + gap);
       });
     }
@@ -275,7 +277,20 @@
     for (var left = maxLeft; left >= minLeft; left -= 8) {
       if (fallbackPositionSafe(btn, host, left, top)) return true;
     }
-    setFallbackPosition(btn, minLeft, top);
+    function overlapsSibling(left) {
+      for (var k = 0; k < siblingRects.length; k++) {
+        var r = siblingRects[k];
+        if (left < r.right + gap && left + size > r.left - gap) return true;
+      }
+      return false;
+    }
+    for (var j = 0; j < candidates.length; j++) {
+      if (!overlapsSibling(candidates[j])) {
+        setFallbackPosition(btn, candidates[j], top);
+        return false;
+      }
+    }
+    setFallbackPosition(btn, maxLeft, top);
     return false;
   }
 

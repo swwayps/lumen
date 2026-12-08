@@ -728,6 +728,7 @@ end
 
 function Conn:_is_remote_webkit_target()
   if self.browser_target then return true end
+  if self.title == "Welcome to Steam" then return true end
   local u = tostring(self.url or "")
   return u:find("^https://") ~= nil and u:find("^https://steamloopback%.host") == nil
 end
@@ -909,16 +910,20 @@ function Conn:connect()
   self.deferred_sent = false
   local plan = injector.connection_plan(self.early,
     self.assets and self.assets.bypass_csp)
+  local want_early_webkit = self.assets and type(self.assets.webkit_early_js) == "string"
+    and self:_is_remote_webkit_target()
   if plan.runtime then send_cmd(c, self.session, "Runtime.enable") end
-  if plan.page then send_cmd(c, self.session, "Page.enable") end
+  if plan.page or want_early_webkit then send_cmd(c, self.session, "Page.enable") end
   if plan.bypass_csp then
     send_cmd(c, self.session, "Page.setBypassCSP", { enabled=true })
   end
   -- _enable_fetch is a no-op unless this target needs it (anonymous-web store
   -- pages, or a theme virtual-provider target). Ungated so parental anonymous
   -- reloads still enable Fetch, not only theme targets.
-  if plan.fetch then self:_enable_fetch() end
-  if plan.page then self:_install_webkit_early() end
+  if plan.fetch or (want_early_webkit and self.assets.virtual_provider) then
+    self:_enable_fetch()
+  end
+  if plan.page or want_early_webkit then self:_install_webkit_early() end
   if plan.binding then
     send_cmd(c, self.session, "Runtime.addBinding", { name = BINDING })
   end
@@ -1304,6 +1309,10 @@ function Conn:drain()
             -- popup hook. Keep it alive across context replacement without
             -- enabling Page, bindings or readiness probes during Steam boot.
             log("recreation early (" .. self.title .. "): " .. m.method .. " -> re-inject")
+            if self.assets and type(self.assets.webkit_early_js) == "string"
+                and self:_is_remote_webkit_target() then
+              self:_install_webkit_early()
+            end
             self:_inject_once()
           else
             -- Steam can replace the renderer behind a still-open target. CDP
@@ -1321,6 +1330,7 @@ function Conn:drain()
               send_cmd(c, self.session, "Page.setBypassCSP", { enabled=true })
             end
             if plan.fetch then self:_enable_fetch() end
+            if plan.page then self:_install_webkit_early() end
             if plan.binding then
               send_cmd(c, self.session, "Runtime.addBinding", { name = BINDING })
             end
@@ -2030,6 +2040,7 @@ function State:_sync_targets(targets, channels, early)
         or #(old.deferred_js or {}) ~= #(new.deferred_js or {})
         or (old.polyfill ~= nil) ~= (new.polyfill ~= nil)
         or (old.virtual_provider ~= nil) ~= (new.virtual_provider ~= nil)
+        or old.webkit_early_js ~= new.webkit_early_js
         or existing.browser_target ~= (r.browser == true)
         or existing.early ~= (early == true)
       if changed then

@@ -191,8 +191,16 @@ do
     "cold boot uses a tiny prepaint hook instead of evaluating the compiled theme")
   assert(runtime.popup_guard_hook:find("AddPopupCreatedCallback", 1, true)
       and runtime.popup_guard_hook:find("lumen%-theme%-prepaint")
-      and runtime.popup_guard_hook:find("8000", 1, true),
-    "the tiny hook guards existing and future popups with a bounded fail-safe")
+      and runtime.popup_guard_hook:find("2500", 1, true)
+      and not runtime.popup_guard_hook:find("8000", 1, true),
+    "the tiny hook guards existing and future popups with a tight 2500ms fail-safe")
+  assert(runtime.popup_hook:find('document.title==="SharedJSContext"', 1, true)
+      and runtime.popup_hook:find('location.pathname==="/index.html"', 1, true)
+      and runtime.popup_hook:find('IN_STEAMUI_SHARED_CONTEXT=true', 1, true),
+    "popup hook matches SharedJSContext on both steamrt64 and legacy clients")
+  assert(runtime.popup_hook:find("trapPopupManager()", 1, true)
+      and runtime.popup_hook:find('Object.defineProperty(window,"g_PopupManager"', 1, true),
+    "popup hook traps g_PopupManager assignment before first paint")
   assert(runtime.popup_guard_hook:find("Object.defineProperty", 1, true)
       and runtime.popup_guard_hook:find('"g_PopupManager"', 1, true),
     "the file preloader traps PopupManager assignment before library.js can create a popup")
@@ -234,6 +242,13 @@ do
     "popup CSS loads every theme asset from the same-origin native asset mount")
   assert(not runtime.popup_hook:find("lumen-theme.local/Fixture/test/fonts/fixture.woff2", 1, true),
     "pre-login assets never depend on the later CDP virtual provider")
+  local cdp_fallback = assert(engine.build({enabled=true,allow_javascript=true,
+    active="Fixture",preferences={Fixture={__rootcolors={accent="#ff00aa"},
+      radius=8,variant="Rounded"}},origins={Fixture={commit="test"}}},
+    root, { native_preload = false }))
+  assert(cdp_fallback.popup_hook:find("lumen-theme.local\\/Fixture\\/test\\/fonts\\/fixture.woff2", 1, true)
+      and not cdp_fallback.popup_hook:find("steamloopback.host\\/lumen-theme-assets\\/", 1, true),
+    "CDP fallback rewrites popup asset URLs to lumen-theme.local instead of steamloopback.host")
   assert(runtime.popup_hook:find("setInterval", 1, true)
       and runtime.popup_hook:find("g_PopupManager", 1, true),
     "popup hook waits for PopupManager during cold boot")

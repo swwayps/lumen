@@ -286,8 +286,9 @@ local function palette_seed(manifest, dir, prefs)
   return out
 end
 
-function engine.build(config, root)
+function engine.build(config, root, options)
   if not themes.active_key(config) then return nil end
+  local native_preload = not (type(options) == "table" and options.native_preload == false)
   root = root or themes.root_path()
   local dir = root .. "/" .. config.active
   local origin = type(config.origins) == "table" and config.origins[config.active] or nil
@@ -421,14 +422,16 @@ function engine.build(config, root)
     return bytes, m
   end
   local popup_assets = {}
-  local popup_asset_suffix = "?lumen-theme=" ..
-    url_encode_path(config.active .. ":" .. version)
+  local popup_asset_prefix = native_preload and POPUP_ASSET_PREFIX or prefix
+  local popup_asset_suffix = native_preload
+    and ("?lumen-theme=" .. url_encode_path(config.active .. ":" .. version))
+    or nil
   for _, asset in ipairs(assets) do
     if asset.kind == "css" and not asset.browserOnly then
       local body = asset.body
       if not body and asset.path then
         local raw, norm = safe_read(dir, asset.path, true)
-        if raw and norm then body = bundle_css(dir, norm, raw, POPUP_ASSET_PREFIX,
+        if raw and norm then body = bundle_css(dir, norm, raw, popup_asset_prefix,
           nil, nil, false, popup_asset_suffix) end
       end
       popup_assets[#popup_assets+1] = {
@@ -680,18 +683,39 @@ function engine.build(config, root)
       if(document.readyState==="loading")document.addEventListener("DOMContentLoaded",ready,{once:true});else ready();
     }
     armDocument();
-    function install(){
+    function install(manager){
       try{
-        if(typeof g_PopupManager==="undefined"||!g_PopupManager||typeof g_PopupManager.GetPopups!=="function"||typeof g_PopupManager.AddPopupCreatedCallback!=="function")return false;
+        var pm=manager||(typeof g_PopupManager!=="undefined"?g_PopupManager:window.g_PopupManager);
+        if(!pm||typeof pm.GetPopups!=="function"||typeof pm.AddPopupCreatedCallback!=="function")return false;
         var key=P.native+":"+P.revision;
-        if(window.__lumenPopupThemeInstalled===key){Array.from(g_PopupManager.GetPopups()).forEach(schedule);return true}
+        if(window.__lumenPopupThemeInstalled===key){Array.from(pm.GetPopups()).forEach(schedule);return true}
         window.__lumenPopupThemeInstalled=key;
         var activeSchedule=function(ctx){if(window.__lumenPopupThemeInstalled===key)schedule(ctx)};
-        Array.from(g_PopupManager.GetPopups()).forEach(activeSchedule);g_PopupManager.AddPopupCreatedCallback(activeSchedule);return true;
+        Array.from(pm.GetPopups()).forEach(activeSchedule);pm.AddPopupCreatedCallback(activeSchedule);return true;
       }catch(e){return false}
     }
-    var sharedHost=location.hostname==="steamloopback.host"&&location.search.indexOf("IN_STEAMUI_SHARED_CONTEXT=true")>=0;
+    function trapPopupManager(){
+      try{
+        var desc=Object.getOwnPropertyDescriptor(window,"g_PopupManager");
+        if(desc&&!desc.configurable)return;
+        if(desc&&(typeof desc.get==="function"||typeof desc.set==="function")){
+          var origGet=desc.get,origSet=desc.set;
+          Object.defineProperty(window,"g_PopupManager",{configurable:true,enumerable:true,
+            get:function(){return origGet?origGet.call(window):undefined},
+            set:function(next){if(origSet)origSet.call(window,next);install(next)}});
+          var cur=origGet?origGet.call(window):undefined;
+          if(cur)install(cur);
+          return;
+        }
+        var value=desc&&desc.value;
+        Object.defineProperty(window,"g_PopupManager",{configurable:true,enumerable:true,
+          get:function(){return value},set:function(next){value=next;install(next)}});
+        if(value)install(value);
+      }catch(e){}
+    }
+    var sharedHost=location.hostname==="steamloopback.host"&&(document.title==="SharedJSContext"||location.pathname==="/index.html"||location.search.indexOf("IN_STEAMUI_SHARED_CONTEXT=true")>=0);
     if(!sharedHost)return;
+    trapPopupManager();
     if(!install()){
       if(window.__lumenPopupThemeTimer)clearInterval(window.__lumenPopupThemeTimer);
       var tries=0;window.__lumenPopupThemeTimer=setInterval(function(){tries++;if(install()||tries>=500){clearInterval(window.__lumenPopupThemeTimer);window.__lumenPopupThemeTimer=null}},10);
@@ -711,7 +735,7 @@ function engine.build(config, root)
         var g=d.getElementById("lumen-theme-prepaint");
         if(!g){g=d.createElement("style");g.id="lumen-theme-prepaint";g.textContent="body{visibility:hidden!important}";(d.head||d.documentElement).appendChild(g)}
         if(w.__lumenThemePrepaintTimer)w.clearTimeout(w.__lumenThemePrepaintTimer);
-        w.__lumenThemePrepaintTimer=w.setTimeout(function(){var n=d.getElementById("lumen-theme-prepaint");if(n)n.remove();w.__lumenThemePrepaintTimer=null},8000);
+        w.__lumenThemePrepaintTimer=w.setTimeout(function(){var n=d.getElementById("lumen-theme-prepaint");if(n)n.remove();w.__lumenThemePrepaintTimer=null},2500);
       }catch(e){}
     }
     function install(manager){

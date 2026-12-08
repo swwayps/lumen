@@ -423,9 +423,9 @@ local function build_channels(theme_config, clean_previous)
     out[#out+1] = { all=true, compose=true,
       assets={ polyfill=nil, css={}, js={THEME_CLEANUP_JS} } }
   end
-  local runtime = themeengine.build(configured)
-  local preloaded = false
   local native_preload = os.getenv("LUMEN_THEME_PRELOAD_ACTIVE") == "1"
+  local runtime = themeengine.build(configured, nil, { native_preload = native_preload })
+  local preloaded = false
   local preload_ok, preload_state
   if native_preload then
     preload_ok, preload_state = themepreload.stage(runtime)
@@ -446,6 +446,9 @@ local function build_channels(theme_config, clean_previous)
   elseif runtime then
     io.stderr:write("[lumen] WARN: theme preloader unavailable; using CDP fallback: "
       .. tostring(preload_state) .. "\n")
+    if native_preload then
+      runtime = themeengine.build(configured, nil, { native_preload = false })
+    end
   end
   if runtime then
     -- On a normal native Steam install the file preloader has already armed
@@ -461,6 +464,19 @@ local function build_channels(theme_config, clean_previous)
       out[#out+1] = { titles={ ["SharedJSContext"]=true }, compose=true,
         assets={polyfill=nil,css={},js={runtime.popup_hook}} }
     end
+    if runtime.assets and runtime.assets.webkit_early_js then
+      out[#out+1] = {
+        titles = { ["Welcome to Steam"] = true },
+        origins = { { host = "store.steampowered.com" },
+                    { host = "steamcommunity.com" } },
+        compose = true, early = true, browser = true,
+        assets = {
+          polyfill = nil, css = {}, js = {},
+          webkit_early_js = runtime.assets.webkit_early_js,
+          virtual_provider = runtime.assets.virtual_provider,
+        },
+      }
+    end
     out[#out+1] = { all=true, compose=true, assets=runtime.assets }
   end
   return out
@@ -469,6 +485,7 @@ local initial_theme_config = themes.load_config()
 local consume_default_override = initial_theme_config.force_default_theme == true
 local channels = build_channels(initial_theme_config)
 loop.run({
+  lua_dir = lua_dir,
   registry = registry,
   channels = channels,
   on_steam_returned = refresh_parental_unlock,
