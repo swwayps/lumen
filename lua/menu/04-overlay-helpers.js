@@ -22,11 +22,11 @@
   // swallow the burst from a double-click.
   var RELAY_COALESCE_MS = 250;
   var _lastRelay = {};
-  function relay(fn) {
+  function relay(fn, args) {
     var now = Date.now();
     if (now - (_lastRelay[fn] || 0) < RELAY_COALESCE_MS) return;
     _lastRelay[fn] = now;
-    call(fn).catch(function () {});
+    call(fn, args).catch(function () {});
   }
 
   // Close is TWO steps, and the order matters.
@@ -42,13 +42,28 @@
   // contexts (none of them visible, or we would not have been the one clicked).
   function requestClose() {
     closeOverlay();
+    // An explicit close ends any preceding open burst so an immediate reopen
+    // within RELAY_COALESCE_MS is never swallowed.
+    _lastRelay["__lumenOpen"] = 0;
     relay("__lumenClose");
   }
-  // Open still goes through the sidecar: it targets whichever view is on top,
-  // and the menubar we were clicked from may be behind a store/community web
-  // view. Opening locally would render the window into a hidden context.
+  // When clicked in the desktop shell and no Store/Community webview is known
+  // to be covering it, open locally right away — matching requestClose() — so
+  // clicking the menubar button is instant even if the single-threaded sidecar
+  // is mid-RPC (e.g. GetGameUpdates / GetAboutVersions) or probing /json.
+  // Still relay __lumenOpen so if a webview just became visible before its
+  // visibility flag propagated, the sidecar opens it on top and closes this
+  // optimistic shell copy.
   function requestOpen() {
-    relay("__lumenOpen");
+    var optimistic = false;
+    if (window.__lumenShellTarget === true
+        && !window.__lumenWebviewVisible
+        && typeof openOverlay === "function") {
+      openOverlay();
+      optimistic = true;
+    }
+    _lastRelay["__lumenClose"] = 0;
+    relay("__lumenOpen", optimistic ? { optimistic: true } : undefined);
   }
 
   // Steam's Gamepad UI keeps its focus controller in SharedJSContext. The

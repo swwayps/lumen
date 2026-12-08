@@ -951,6 +951,129 @@ do
     assert_true(#unready_sock.sent == 0 and #shell_sock.sent == 1,
       "uninjected browser conn in visible_views does not swallow overlay open")
   end
+
+  -- A dead/closed Store target must not fail closed as uncertain.
+  do
+    local dead_fired, dead_reason = injector.fire_visible_webview({ SAMPLE[3] },
+      8080, "window.__lumenOpenOverlay&&window.__lumenOpenOverlay()",
+      function() return nil, "closed" end)
+    assert_true(not dead_fired and dead_reason == nil,
+      "a closed/vanished webview target does not block falling through to shell")
+  end
+
+  -- Optimistic shell open reconciled when a webview actually handles the open:
+  -- closes the shell copy and updates window.__lumenWebviewVisible=true.
+  do
+    local s = injector.new({ channels = {}, registry = {} })
+    local shell_ws = "ws://localhost:8080/devtools/page/shell-opt"
+    local shell_sock = fake_sock()
+    s.conns[shell_ws] = {
+      ws_url = shell_ws, title = "Steam", url = "about:blank?browserType=4",
+      browser_target = false, injected = true,
+      sock = shell_sock, session = cdp.new_session(),
+    }
+    s._fire_on_top = function() return true, "webview" end
+    s:broadcast_overlay(true, { optimistic_shell = true })
+    assert_true(#shell_sock.sent == 2,
+      "optimistic shell open closes shell copy and syncs __lumenWebviewVisible when webview wins")
+  end
+
+  -- Conn:drain() prioritizes control relays (__lumenOpen/__lumenClose) ahead
+  -- of heavy RPCs, coalesces superseded open/close bursts, and runs at most
+  -- one normal RPC per drain tick so fresh clicks are never starved.
+  do
+    local wsframe = require("wsframe")
+    local json = require("json")
+    local polyfill = require("polyfill")
+    local order = {}
+    local broadcasts = {}
+    local registry = {
+      SlowOne = function() order[#order + 1] = "SlowOne"; return '{"ok":1}' end,
+      SlowTwo = function() order[#order + 1] = "SlowTwo"; return '{"ok":2}' end,
+    }
+    local s = injector.new({ channels = {}, registry = registry })
+    s.broadcast_overlay = function(_, open)
+      broadcasts[#broadcasts + 1] = open and "open" or "close"
+      order[#order + 1] = open and "__lumenOpen" or "__lumenClose"
+    end
+    local conn = injector._new_conn({
+      title = "Steam", url = "about:blank?browserType=4",
+      webSocketDebuggerUrl = "ws://localhost:8080/devtools/page/prio",
+    }, {}, registry, s, false, false, false)
+    local function binding_frame(id, fn)
+      local payload = json.encode({ id = id, fn = fn, args = {}, [polyfill.TOKEN_FIELD] = conn.token })
+      return wsframe.encode_text(json.encode({
+        method = "Runtime.bindingCalled",
+        params = { name = "__lumenSend", payload = payload },
+      }))
+    end
+    local incoming = binding_frame(1, "SlowOne")
+      .. binding_frame(2, "SlowTwo")
+      .. binding_frame(3, "__lumenClose")
+      .. binding_frame(4, "__lumenOpen")
+    local sent = {}
+    conn.sock = {
+      settimeout = function() end,
+      send = function(_, data) sent[#sent + 1] = data; return #data end,
+      receive = function()
+        local out = incoming
+        incoming = ""
+        if out == "" then return nil, "timeout", "" end
+        return nil, "timeout", out
+      end,
+    }
+    conn.session = cdp.new_session()
+    s.conns[conn.ws_url] = conn
+
+    assert_true(conn:drain() == true, "first drain succeeds")
+    assert_true(#broadcasts == 1 and broadcasts[1] == "open",
+      "superseded __lumenClose before __lumenOpen in same batch is coalesced")
+    assert_true(#order == 2 and order[1] == "__lumenOpen" and order[2] == "SlowOne",
+      "control relay runs before queued RPCs, and only one RPC runs per tick")
+    assert_true(s:needs_fast_tick() == true,
+      "remaining queued RPCs request fast tick so loop immediately polls fresh input")
+
+    -- A new __lumenOpen arriving before the second tick preempts SlowTwo.
+    incoming = binding_frame(5, "__lumenOpen")
+    assert_true(conn:drain() == true, "second drain succeeds")
+    assert_true(#order == 4 and order[3] == "__lumenOpen" and order[4] == "SlowTwo",
+      "fresh __lumenOpen preempts previously queued SlowTwo")
+    assert_true(s:needs_fast_tick() == false,
+      "fast tick clears once pending_rpcs drains")
+  end
+
+  -- Runtime.executionContextsCleared on a non-early browser target clears
+  -- injected/visibility state without sending redundant domain-restore commands.
+  do
+    local wsframe = require("wsframe")
+    local json = require("json")
+    local s = injector.new({ channels = {}, registry = {} })
+    local conn = injector._new_conn({
+      title = "data:text/html,<body></body>",
+      url = "data:text/html,%3Cbody%3E%3C%2Fbody%3E",
+      webSocketDebuggerUrl = "ws://localhost:8080/devtools/page/cleared",
+    }, {}, {}, s, false, true, false)
+    conn.injected = true
+    s:set_view_visibility(conn.ws_url, true)
+    local sent = {}
+    local incoming = wsframe.encode_text(json.encode({
+      method = "Runtime.executionContextsCleared", params = {},
+    }))
+    conn.sock = {
+      settimeout = function() end,
+      send = function(_, data) sent[#sent + 1] = data; return #data end,
+      receive = function()
+        local out = incoming; incoming = ""
+        if out == "" then return nil, "timeout", "" end
+        return nil, "timeout", out
+      end,
+    }
+    conn.session = cdp.new_session()
+    assert_true(conn:drain() == true, "drain handles executionContextsCleared")
+    assert_true(conn.injected == false and s.visible_views[conn.ws_url] == nil
+        and #sent == 0,
+      "executionContextsCleared marks uninjected and clears visibility without redundant domain resets")
+  end
 end
 
 print("test_inject: ALL PASS")

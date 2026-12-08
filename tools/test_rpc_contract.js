@@ -59,7 +59,7 @@ const unexpectedDynamicCalls = menu.split("\n").filter((line) =>
   && !/^\s*(?:\/\/|\/\*|\*)/.test(line)
   && !/function\s+call\s*\(/.test(line)
   && !/function\s+themeCall\s*\(/.test(line)
-  && !/call\(fn\)/.test(line),
+  && !/call\(fn(?:\s*,\s*args)?\)/.test(line),
 );
 const available = new Set([...allowlisted, ...registered, ...controls]);
 const missing = [...calls].filter((name) => !available.has(name)).sort();

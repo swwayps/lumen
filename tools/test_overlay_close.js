@@ -26,17 +26,21 @@ const source = [
   "})();",
 ].join("\n");
 
-function harness() {
+function harness(opts) {
+  opts = opts || {};
   const relays = [];
-  let overlayPresent = true;
+  let overlayPresent = opts.initialOpen !== undefined ? opts.initialOpen : true;
+  let openCalls = 0;
   let clock = 1000;
   const overlay = { remove() { overlayPresent = false; } };
   const window = {
+    __lumenShellTarget: opts.shellTarget,
+    __lumenWebviewVisible: opts.webviewVisible,
     Millennium: {
-      callServerMethod(plugin, fn) {
+      callServerMethod(plugin, fn, args) {
         // A relay that never settles stands in for the blocked sidecar loop, and
         // for the answer being dropped outright on a context recreation.
-        const relay = { fn };
+        const relay = { fn, args };
         relay.promise = new Promise((resolve) => { relay.settle = resolve; });
         relays.push(relay);
         return relay.promise;
@@ -47,13 +51,25 @@ function harness() {
     getElementById: () => (overlayPresent ? overlay : null),
     removeEventListener() {},
   };
-  vm.runInNewContext(source,
+  const extra = opts.withOpenOverlay
+    ? [
+        fragment("01-core.js"),
+        "function openOverlay() { window.__openCalls = (window.__openCalls || 0) + 1; window.__setOpen(true); }",
+        fragment("04-overlay-helpers.js"),
+        "window.__t = { requestClose: requestClose, requestOpen: requestOpen };",
+        "})();",
+      ].join("\n")
+    : source;
+  window.__setOpen = (v) => { overlayPresent = v; };
+  vm.runInNewContext(extra,
     { window, document, Promise, JSON, Error, console, Date: { now: () => clock } },
     { filename: "overlay-close.js" });
   return {
     relays,
+    window,
     api: window.__t,
     isOpen: () => overlayPresent,
+    openCalls: () => window.__openCalls || openCalls,
     reopen: () => { overlayPresent = true; },
     advance: (ms) => { clock += ms; },
     names: () => relays.map((relay) => relay.fn),
@@ -105,6 +121,35 @@ async function main() {
   o.api.requestOpen();
   assert.deepStrictEqual(o.names(), ["__lumenOpen", "__lumenOpen"],
     "a deliberate second open still goes out");
+
+  // Rapid open -> close -> open within RELAY_COALESCE_MS (250ms) must never
+  // swallow the reopen.
+  const rapid = harness({ initialOpen: false, shellTarget: true, webviewVisible: false, withOpenOverlay: true });
+  rapid.api.requestOpen();
+  assert.strictEqual(rapid.isOpen(), true,
+    "desktop shell opens synchronously when no webview is visible");
+  assert.strictEqual(rapid.relays[0].args && rapid.relays[0].args.optimistic, true,
+    "optimistic shell open notifies the sidecar");
+  rapid.advance(40);
+  rapid.api.requestClose();
+  assert.strictEqual(rapid.isOpen(), false,
+    "close removes the overlay synchronously");
+  rapid.advance(40);
+  rapid.api.requestOpen();
+  assert.strictEqual(rapid.isOpen(), true,
+    "immediate reopen within 250ms opens synchronously even while sidecar relays are unsettled");
+  assert.deepStrictEqual(rapid.names(), ["__lumenOpen", "__lumenClose", "__lumenOpen"],
+    "alternating open/close/open within 250ms never drops the second open");
+
+  // When a Store/Community webview is known to be visible on top, the shell
+  // must NOT open locally behind it — wait for the sidecar relay instead.
+  const store = harness({ initialOpen: false, shellTarget: true, webviewVisible: true, withOpenOverlay: true });
+  store.api.requestOpen();
+  assert.strictEqual(store.isOpen(), false,
+    "shell does not open optimistically behind a visible Store/Community webview");
+  assert.strictEqual(store.openCalls(), 0);
+  assert.deepStrictEqual(store.names(), ["__lumenOpen"]);
+  assert.strictEqual(Boolean(store.relays[0].args && store.relays[0].args.optimistic), false);
 
   console.log("ok   the X closes the window instantly, and relays never wedge or pile up");
 }

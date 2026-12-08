@@ -376,10 +376,11 @@ function injector.fire_visible_webview(targets, port, expr, evaluate)
   for _, target in ipairs(targets or {}) do
     local ws = target.webSocketDebuggerUrl
     if ws and menu_webview_url(target.url) then
-      local ok, status, err = pcall(evaluate, port, ws, wrapped, 0.5)
+      local ok, status, err = pcall(evaluate, port, ws, wrapped, 0.25)
       if not ok then err, status = status, nil end
       if status == "fired" then return true end
-      if status ~= "hidden" and not uncertain then
+      local gone = err == "closed" or err == "connect failed" or err == "handshake failed"
+      if status ~= "hidden" and not gone and not uncertain then
         uncertain = tostring(err or status or "no result")
       end
     end
@@ -721,6 +722,7 @@ local function conn_new(target, assets, registry, manager, recovery, browser_tar
     doc_script_ids = {},
     pending_doc_script_ids = {},
     webkit_doc_installed = false,
+    pending_rpcs = {},
   }, Conn)
 end
 
@@ -966,6 +968,12 @@ function Conn:inject()
   for _, js in ipairs(a.js or {}) do
     send_cmd(c, s, "Runtime.evaluate", { expression = js, returnByValue = true })
   end
+  if self.manager and (injector.is_menu_shell_title(self.title)
+      or tostring(self.url or ""):find("browserType=4", 1, true)) then
+    local vis = self.manager:has_visible_webview() and "true" or "false"
+    send_cmd(c, s, "Runtime.evaluate",
+      { expression = "window.__lumenWebviewVisible=" .. vis, returnByValue = true })
+  end
   -- At cold boot the first tiny script installs a synchronous PopupManager
   -- prepaint guard.  Do not put the multi-megabyte compiled theme in that same
   -- evaluate: wait until Chromium acknowledges the guard, then send the heavy
@@ -992,12 +1000,27 @@ end
 -- subframes included, while the polyfill (and therefore the token) is evaluated
 -- only in the page's own default context. Anything that calls the binding
 -- without the token did not come from the code we injected: drop it silently.
-function Conn:_on_binding(payload_str)
-  local req, why = polyfill.parse_request(payload_str, self.token)
-  if not req then
-    log("binding call rejected (" .. tostring(why) .. "): " .. tostring(self.title))
-    return
-  end
+-- Lightweight UI control relays must never wait behind a backlog of heavy
+-- backend RPCs (e.g. GetGameUpdates or GetAboutVersions) queued in the same
+-- drain batch. Prioritizing them and coalescing superseded open/close bursts
+-- keeps the menubar button responsive even under heavy preload load.
+local CONTROL_BINDINGS = {
+  __lumenOpen = true,
+  __lumenClose = true,
+  __lumenViewVisibility = true,
+  __lumenSlsWarn = true,
+}
+
+function injector.is_control_binding(fn)
+  return CONTROL_BINDINGS[fn] == true
+end
+
+function Conn:_resolve_binding(id, result)
+  local expr = polyfill.resolve_js(json.encode(tostring(id)), json.encode(result))
+  if self.sock then send_cmd(self.sock, self.session, "Runtime.evaluate", { expression = expr }) end
+end
+
+function Conn:_dispatch_binding_req(req)
   local id = req.id
   local result
   -- Control commands: open/close the Lumen overlay in EVERY injected context
@@ -1006,12 +1029,16 @@ function Conn:_on_binding(payload_str)
   -- renders the overlay natively in whichever view is on top, so input works and
   -- it survives minimize/restore — unlike hiding the embedded browser view.
   if req.fn == "__lumenOpen" or req.fn == "__lumenClose" then
-    if self.manager then self.manager:broadcast_overlay(req.fn == "__lumenOpen") end
+    if self.manager then
+      local opts = (req.fn == "__lumenOpen" and type(req.args) == "table"
+        and req.args.optimistic == true) and { optimistic_shell = true } or nil
+      self.manager:broadcast_overlay(req.fn == "__lumenOpen", opts)
+    end
     result = '{"ok":true}'
   elseif req.fn == "__lumenViewVisibility" then
     if self.manager then
       self.manager:set_view_visibility(self.ws_url,
-        req.args and req.args.visible == true)
+        req.args and req.args.visible == true, true)
     end
     result = '{"ok":true}'
   elseif req.fn == "__lumenSlsWarn" then
@@ -1103,8 +1130,17 @@ function Conn:_on_binding(payload_str)
     result = injector.dispatch_method(self.registry, req.fn, req.args)
   end
   -- Resolve the page-side promise. id + result passed as JS string literals.
-  local expr = polyfill.resolve_js(json.encode(tostring(id)), json.encode(result))
-  if self.sock then send_cmd(self.sock, self.session, "Runtime.evaluate", { expression = expr }) end
+  self:_resolve_binding(id, result)
+end
+
+-- Handle a Runtime.bindingCalled: parse, verify token, and dispatch.
+function Conn:_on_binding(payload_str)
+  local req, why = polyfill.parse_request(payload_str, self.token)
+  if not req then
+    log("binding call rejected (" .. tostring(why) .. "): " .. tostring(self.title))
+    return
+  end
+  self:_dispatch_binding_req(req)
 end
 
 -- Drain available frames; handle bindingCalled + re-inject on recreation.
@@ -1115,6 +1151,7 @@ function Conn:drain()
   local got = data or partial
   if got and #got > 0 then self.buf = self.buf .. got end
   if err == "closed" then return false end
+  local control_queue = {}
   while true do
     local frame, opcode, rest, complete = wsframe.decode_frame(self.buf)
     if not complete then break end
@@ -1169,7 +1206,7 @@ function Conn:drain()
         self.visibility_probe_id = nil
         local visible = m.result and m.result.result and m.result.result.value == true
         if self.manager and self.ws_url then
-          self.manager:set_view_visibility(self.ws_url, visible)
+          self.manager:set_view_visibility(self.ws_url, visible, true)
         end
       elseif m.kind == "event" then
         if m.method == "Page.frameNavigated"
@@ -1215,10 +1252,29 @@ function Conn:drain()
             })
           end
         elseif m.method == "Runtime.bindingCalled" and m.params and m.params.name == BINDING then
-          self:_on_binding(m.params.payload)
+          local req, why = polyfill.parse_request(m.params.payload, self.token)
+          if not req then
+            log("binding call rejected (" .. tostring(why) .. "): " .. tostring(self.title))
+          elseif CONTROL_BINDINGS[req.fn] then
+            control_queue[#control_queue + 1] = req
+          else
+            self.pending_rpcs = self.pending_rpcs or {}
+            self.pending_rpcs[#self.pending_rpcs + 1] = req
+          end
         elseif m.method == "Page.loadEventFired" or m.method == "Page.domContentEventFired" then
           -- Page finished loading: safe to inject now.
           self:_inject_once()
+        elseif m.method == "Runtime.executionContextsCleared" and not self.early then
+          -- Context is being torn down; mark uninjected and clear stale
+          -- visibility, but wait for Page.frameNavigated / executionContextCreated
+          -- to restore domains and probe once (avoids a 4x recreation storm on
+          -- Steam's data:text/html library tracking stub).
+          self.injected = false
+          if self.browser_target and self.manager and self.ws_url then
+            self.manager:set_view_visibility(self.ws_url, false, true)
+          end
+          self.deferred_after_id = nil
+          self.deferred_sent = false
         elseif m.method == "Runtime.executionContextCreated" or
                m.method == "Page.frameNavigated" or
                m.method == "Runtime.executionContextsCleared" then
@@ -1233,7 +1289,7 @@ function Conn:drain()
           end
           self.injected = false
           if self.browser_target and self.manager and self.ws_url then
-            self.manager:set_view_visibility(self.ws_url, false)
+            self.manager:set_view_visibility(self.ws_url, false, true)
           end
           self.deferred_after_id = nil
           self.deferred_sent = false
@@ -1269,6 +1325,32 @@ function Conn:drain()
       end
     end
   end
+  -- Process all control bindings first, coalescing superseded open/close bursts
+  -- so a stale __lumenClose queued behind a slow RPC never closes a freshly
+  -- reopened overlay when [__lumenClose, __lumenOpen] arrive together.
+  if #control_queue > 0 then
+    local last_overlay_idx
+    for i, req in ipairs(control_queue) do
+      if req.fn == "__lumenOpen" or req.fn == "__lumenClose" then
+        last_overlay_idx = i
+      end
+    end
+    for i, req in ipairs(control_queue) do
+      if (req.fn == "__lumenOpen" or req.fn == "__lumenClose")
+          and i < last_overlay_idx then
+        self:_resolve_binding(req.id, '{"ok":true}')
+      else
+        self:_dispatch_binding_req(req)
+      end
+    end
+  end
+  -- Run at most one normal RPC per drain tick so the event loop can read fresh
+  -- socket frames (e.g. a new __lumenOpen / __lumenClose) before starting the
+  -- next queued heavy RPC (GetGameUpdates / GetAboutVersions).
+  if self.pending_rpcs and #self.pending_rpcs > 0 then
+    local next_req = table.remove(self.pending_rpcs, 1)
+    self:_dispatch_binding_req(next_req)
+  end
   if self.recovery_failed then return false end
   self:_poll_anonymous()
   return true
@@ -1276,7 +1358,7 @@ end
 
 function Conn:close()
   if self.manager and self.ws_url then
-    self.manager:set_view_visibility(self.ws_url, false)
+    self.manager:set_view_visibility(self.ws_url, false, true)
   end
   if self.sock and self.session and self.doc_script_ids then
     for _, ident in ipairs(self.doc_script_ids) do
@@ -1911,6 +1993,7 @@ end
 function State:needs_fast_tick()
   for _, conn in pairs(self.conns) do
     if conn.requests and next(conn.requests) ~= nil then return true end
+    if conn.pending_rpcs and #conn.pending_rpcs > 0 then return true end
   end
   return false
 end
@@ -2432,7 +2515,7 @@ function State:_fire_on_top(expr, deps)
   if not port then return false, "no_port" end
   local fired, uncertain = injector.fire_visible_webview(
     targets, port, expr, evaluate)
-  if fired then return true end
+  if fired then return true, "webview" end
   if uncertain then
     log("top-surface relay deferred: " .. uncertain)
     return false, "uncertain"
@@ -2445,10 +2528,10 @@ function State:_fire_on_top(expr, deps)
   if wrapped then
     for ws_url, conn in pairs(self.conns) do
       if conn.sock and conn.browser_target and not menu_webview_url(conn.url) then
-        local ok, status = pcall(evaluate, port, conn.ws_url or ws_url, wrapped, 0.5)
+        local ok, status = pcall(evaluate, port, conn.ws_url or ws_url, wrapped, 0.25)
         if ok and status == "fired" then
           self:set_view_visibility(conn.ws_url or ws_url, true)
-          return true
+          return true, "webview"
         elseif ok and status == "hidden" then
           self:set_view_visibility(conn.ws_url or ws_url, false)
         end
@@ -2466,10 +2549,40 @@ function State:_fire_on_top(expr, deps)
       shell_fired = fire(conn) or shell_fired
     end
   end
-  return shell_fired
+  return shell_fired, shell_fired and "shell" or nil
 end
 
-function State:broadcast_overlay(open)
+function State:has_visible_webview()
+  return next(self.visible_views) ~= nil
+end
+
+function State:_sync_shell_webview_flag(force_value)
+  local visible = force_value
+  if visible == nil then visible = self:has_visible_webview() end
+  local expr = "window.__lumenWebviewVisible=" .. (visible and "true" or "false")
+  for _, conn in pairs(self.conns) do
+    local u = conn.url or ""
+    if conn.sock and (injector.is_menu_shell_title(conn.title)
+        or u:find("browserType=4", 1, true)) then
+      send_cmd(conn.sock, conn.session, "Runtime.evaluate",
+        { expression = expr, returnByValue = true })
+    end
+  end
+end
+
+function State:_close_shell_overlay()
+  local expr = "window.__lumenCloseOverlay&&window.__lumenCloseOverlay()"
+  for _, conn in pairs(self.conns) do
+    local u = conn.url or ""
+    if conn.sock and (injector.is_menu_shell_title(conn.title)
+        or u:find("browserType=4", 1, true)) then
+      send_cmd(conn.sock, conn.session, "Runtime.evaluate",
+        { expression = expr, returnByValue = true })
+    end
+  end
+end
+
+function State:broadcast_overlay(open, opts)
   local expr = open
     and "window.__lumenOpenOverlay&&window.__lumenOpenOverlay()"
     or "window.__lumenCloseOverlay&&window.__lumenCloseOverlay()"
@@ -2484,7 +2597,17 @@ function State:broadcast_overlay(open)
     return
   end
   local fired, reason = self:_fire_on_top(expr)
-  if fired or reason == "uncertain" then return end
+  if fired then
+    if reason == "webview" and opts and opts.optimistic_shell then
+      -- Shell opened optimistically while a webview visibility update was in
+      -- flight: close the shell copy and mark webview visible so the next click
+      -- waits for the webview directly.
+      self:_close_shell_overlay()
+      self:_sync_shell_webview_flag(true)
+    end
+    return
+  end
+  if reason == "uncertain" then return end
   -- Fallback when live target lookup is temporarily unavailable: only trust
   -- browser targets that have actually injected the menu bundle.
   local opened = false
@@ -2496,12 +2619,20 @@ function State:broadcast_overlay(open)
       opened = true
     end
   end
+  if opened and opts and opts.optimistic_shell then
+    self:_close_shell_overlay()
+  end
   if not opened then self:_open_shell_overlay() end
 end
 
-function State:set_view_visibility(ws_url, visible)
+function State:set_view_visibility(ws_url, visible, sync_shell)
+  local had = next(self.visible_views) ~= nil
   if visible then self.visible_views[ws_url] = true
   else self.visible_views[ws_url] = nil end
+  local has = next(self.visible_views) ~= nil
+  if sync_shell and had ~= has then
+    self:_sync_shell_webview_flag(has)
+  end
 end
 
 function State:_open_shell_overlay()
@@ -2550,5 +2681,7 @@ function State:tick()
     self:_discover()
   end
 end
+
+injector._new_conn = conn_new
 
 return injector
