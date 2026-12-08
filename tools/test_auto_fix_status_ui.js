@@ -204,7 +204,7 @@ async function main() {
     pillCss.includes("#lumen-moon-btn:hover .lumen-auto-fix-pill-copy,"));
   check("U11b the pill body wears the Lumen accent, animated in and out",
     pillCss.includes("#lumen-moon-btn:hover,#lumen-moon-btn.lumen-auto-fix-active{opacity:1;"
-      + "background:var(--lumen-theme-accent,#1a9fff);color:#fff;}")
+      + "background:var(--lumen-theme-accent,#1a9fff);color:var(--lumen-theme-accent-text,#fff);}")
       && pillCss.includes("transition:background-color .26s"));
 
   context.showMoonPillMessage("settings", "Lumen settings");

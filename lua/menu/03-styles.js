@@ -11,7 +11,7 @@
   function applyAdaptivePalette(force) {
     var root = document.documentElement;
     if (!window.__lumenThemeApplied) {
-      ["bg","panel","side","raised","text","muted","accent","border"].forEach(function (name) {
+      ["bg","panel","side","raised","text","muted","accent","accent-text","border"].forEach(function (name) {
         root.style.removeProperty("--lumen-theme-" + name);
       });
       _lumenPaletteCache = {};
@@ -24,7 +24,7 @@
     function parse(value, noProbe) {
       if (!value) return null;
       value = String(value).trim();
-      var ref = value.match(/^var\(\s*(--[\w-]+)/);
+      var ref = value.match(/^var\(\s*(--[\w-]+)\s*\)$/);
       if (ref) {
         var resolved = rootStyle.getPropertyValue(ref[1]);
         if (resolved && resolved.trim() !== value) return parse(resolved, noProbe);
@@ -103,6 +103,91 @@
     function chroma(color) { return (Math.max(color[0],color[1],color[2])-Math.min(color[0],color[1],color[2]))/255; }
     function distance(a,b) { return Math.sqrt(Math.pow(a[0]-b[0],2)+Math.pow(a[1]-b[1],2)+Math.pow(a[2]-b[2],2)); }
     function opaque(color) { return color && color[3] > .12; }
+    function rgbToHsl(color) {
+      var r=color[0]/255,g=color[1]/255,b=color[2]/255;
+      var max=Math.max(r,g,b),min=Math.min(r,g,b),d=max-min,h=0,s=0,l=(max+min)/2;
+      if (d>0) {
+        s=l>.5?d/(2-max-min):d/(max+min);
+        if (max===r) h=((g-b)/d+(g<b?6:0))/6;
+        else if (max===g) h=((b-r)/d+2)/6;
+        else h=((r-g)/d+4)/6;
+      }
+      return [h,s,l];
+    }
+    function hslToRgb(h,s,l) {
+      var hue=function(p,q,t){
+        if(t<0)t+=1;if(t>1)t-=1;
+        if(t<1/6)return p+(q-p)*6*t;
+        if(t<1/2)return q;
+        if(t<2/3)return p+(q-p)*(2/3-t)*6;
+        return p;
+      };
+      var q=l<.5?l*(1+s):l+s-l*s,p=2*l-q;
+      var out=s===0?[l,l,l]:[hue(p,q,h+1/3),hue(p,q,h),hue(p,q,h-1/3)];
+      return [Math.round(out[0]*255),Math.round(out[1]*255),Math.round(out[2]*255)];
+    }
+    function isAccentName(name) {
+      return /(?:accent|primary|highlight|online|ingame|link|focus|badge|status|error|warn|danger|success)/.test(name||"");
+    }
+    function isCalmSurface(color) {
+      var l=luminance(color);
+      return chroma(color)<=.30 && (l<=.18 || l>=.72);
+    }
+    function normalizeSurface(color, preferDark) {
+      var l=luminance(color);
+      if (isCalmSurface(color) && (l<.5)===preferDark) return color.slice(0,3);
+      var hsl=rgbToHsl(color);
+      if (preferDark) {
+        var ds=Math.min(hsl[1],.24);
+        var dl=hsl[2]>.16?.13:Math.max(.06,hsl[2]);
+        var darkOut=hslToRgb(hsl[0],ds,dl);
+        while (luminance(darkOut)>.16 && dl>.04) { dl-=.02; darkOut=hslToRgb(hsl[0],ds,dl); }
+        return darkOut;
+      }
+      var ls=Math.min(hsl[1],.18);
+      var ll=hsl[2]<.90?.94:hsl[2];
+      var lightOut=hslToRgb(hsl[0],ls,ll);
+      while (luminance(lightOut)<.78 && ll<.98) { ll+=.02; lightOut=hslToRgb(hsl[0],ls,ll); }
+      return lightOut;
+    }
+    function minContrast(fg, surfaces) {
+      return surfaces.reduce(function(best,surf){ return Math.min(best,contrast(fg,surf)); }, Infinity);
+    }
+    function ensureContrast(fg, surfaces, minRatio, fallbackDark, fallbackLight) {
+      if (minContrast(fg,surfaces)>=minRatio) return fg.slice(0,3);
+      var white=[255,255,255],black=[0,0,0];
+      var target=minContrast(white,surfaces)>=minContrast(black,surfaces)?white:black;
+      if (minContrast(target,surfaces)<minRatio) {
+        var fbDark=fallbackDark||black,fbLight=fallbackLight||white;
+        return minContrast(fbLight,surfaces)>=minContrast(fbDark,surfaces)?fbLight.slice():fbDark.slice();
+      }
+      var lo=0,hi=1;
+      for (var i=0;i<18;i++) {
+        var mid=(lo+hi)/2;
+        if (minContrast(mix(fg,target,mid),surfaces)>=minRatio) hi=mid;
+        else lo=mid;
+      }
+      var candidate=mix(fg,target,hi);
+      if (minContrast(candidate,surfaces)>=minRatio) return candidate;
+      return target.slice();
+    }
+    function pickAccentText(accent) {
+      var white=[255,255,255],nearBlack=[15,18,22],black=[0,0,0];
+      var cWhite=contrast(white,accent),cNear=contrast(nearBlack,accent);
+      if (cWhite>=cNear && cWhite>=4.5) return white;
+      if (cNear>=4.5) return nearBlack;
+      return contrast(black,accent)>=cWhite?black:white;
+    }
+    function pickBorderAlpha(panel, edge, minRatio) {
+      var lo=.14,hi=.65;
+      if (contrast(mix(panel,edge,lo),panel)>=minRatio) return lo;
+      for (var i=0;i<16;i++) {
+        var mid=(lo+hi)/2;
+        if (contrast(mix(panel,edge,mid),panel)>=minRatio) hi=mid;
+        else lo=mid;
+      }
+      return Math.min(.65,Math.ceil(hi*100)/100);
+    }
     function colorKey(color) { return color.slice(0,3).map(function(x){return Math.round(x);}).join(","); }
     function addWeighted(list,color,weight) {
       if (!opaque(color)) return;
@@ -142,9 +227,10 @@
     }
     seedColors.forEach(function(item){if(item)addEntry(item.name,item.value);});
     [
-      ["background",["--st-background","--background-color","--main-background","--theme-background"]],
-      ["panel",["--st-color-2","--st-color-1","--panel-background","--modal-background"]],
-      ["accent",["--st-accent-1","--SystemAccentColor","--accent-color","--theme-accent"]]
+      ["background",["--st-background","--background-color","--main-background","--theme-background","--md-sys-color-background","--md-sys-color-surface","--md-sys-color-surface-container-lowest"]],
+      ["panel",["--st-color-2","--st-color-1","--panel-background","--modal-background","--md-sys-color-surface-container","--md-sys-color-surface-container-low","--md-sys-color-surface-container-high"]],
+      ["text",["--md-sys-color-on-surface","--md-sys-color-on-background","--text-color","--foreground-color"]],
+      ["accent",["--st-accent-1","--SystemAccentColor","--accent-color","--theme-accent","--md-sys-color-primary"]]
     ].forEach(function(group){group[1].forEach(function(name){var value=rootStyle.getPropertyValue(name);if(value)addEntry(group[0]+" "+name,value);});});
 
     var backgrounds=[],texts=[];
@@ -188,40 +274,63 @@
       return bestScore>0?best:null;
     }
     backgrounds.sort(function(a,b){return b.weight-a.weight;});
+    var calmBg=backgrounds.filter(function(item){return isCalmSurface(item.color);})[0];
     var baseEntry=named({background:120,backdrop:115,canvas:110,
       "color-darker":108,"color-darkest":100});
-    var base=baseEntry&&baseEntry.color||(backgrounds[0]&&backgrounds[0].color);
-    if (!base && entries.length) {
-      var ordered=entries.map(function(entry){return entry.color;}).sort(function(a,b){return luminance(a)-luminance(b);});
+    var base=(baseEntry&&!isAccentName(baseEntry.name)&&baseEntry.color)
+      ||(calmBg&&calmBg.color)||(backgrounds[0]&&backgrounds[0].color);
+    var surfaceEntries=entries.filter(function(entry){return !isAccentName(entry.name);});
+    if (!base && surfaceEntries.length) {
+      var ordered=surfaceEntries.map(function(entry){return entry.color;}).sort(function(a,b){return luminance(a)-luminance(b);});
       var darkMode=luminance(ordered[Math.floor(ordered.length/2)])<.5;
       base=ordered[darkMode?Math.max(0,Math.floor(ordered.length*.18)):
         Math.min(ordered.length-1,Math.ceil(ordered.length*.82))];
     }
+    if (!base && entries.length) {
+      var scheme=String(rootStyle.colorScheme||rootStyle.getPropertyValue("--scheme")||"").toLowerCase();
+      base=(scheme.indexOf("light")>=0 && scheme.indexOf("dark")<0)?[244,246,248]:[26,29,35];
+    }
     if (!base) return;
     var dark=luminance(base)<.5;
+    base=normalizeSurface(base,dark);
     var panelEntry=named({panel:120,surface:115,modal:110,"color-2":100,
       "color-dark":108,"color-light":92});
-    var panel=panelEntry&&panelEntry.color;
+    var panel=panelEntry&&!isAccentName(panelEntry.name)&&panelEntry.color;
     function panelScore(candidate,weight) {
       var delta=luminance(candidate)-luminance(base),direction=dark?delta:-delta;
       if(distance(candidate,base)<5||direction<-.015)return -1;
-      return (weight||.1)*10-Math.abs(Math.abs(delta)-.035)*4;
+      return (weight||.1)*10-Math.abs(Math.abs(delta)-.035)*4+(isCalmSurface(candidate)?2:-4);
     }
     if (!panel) {
       var bestPanel=-1;
-      backgrounds.concat(entries.map(function(entry){return {color:entry.color,weight:.08};}))
+      backgrounds.concat(surfaceEntries.map(function(entry){return {color:entry.color,weight:.08};}))
         .forEach(function(item){var score=panelScore(item.color,item.weight);if(score>bestPanel){bestPanel=score;panel=item.color;}});
     }
     if (!panel) panel=mix(base,dark?[255,255,255]:[0,0,0],.08);
+    panel=normalizeSurface(panel,dark);
+    if (distance(panel,base)<5) panel=mix(base,dark?[255,255,255]:[0,0,0],dark?.06:.04);
+
+    var light=!dark,edge=light?[0,0,0]:[255,255,255];
+    var side=mix(panel,edge,light?.04:.06);
+    var raised=mix(panel,edge,light?.08:.09);
+    var surfaces=[base,panel,side,raised];
 
     var textEntry=named({foreground:120,text:115,darkwhite:105,white:100});
-    var text=textEntry&&contrast(textEntry.color,panel)>=3?textEntry.color:null;
+    var text=textEntry&&!isAccentName(textEntry.name)&&contrast(textEntry.color,panel)>=4.5?textEntry.color:null;
     if (!text) {
       var bestText=0;
-      texts.concat(entries.map(function(entry){return {color:entry.color,weight:.05};}))
-        .forEach(function(item){var score=contrast(item.color,panel)+(item.weight||0);if(score>bestText){bestText=score;text=item.color;}});
+      texts.concat(surfaceEntries.map(function(entry){return {color:entry.color,weight:.05};}))
+        .forEach(function(item){
+          var c=contrast(item.color,panel);
+          if (c<4.5) return;
+          var score=c+(item.weight||0);
+          if(score>bestText){bestText=score;text=item.color;}
+        });
     }
     if (!text) text=dark?[232,235,238]:[25,28,32];
+    text=ensureContrast(text,surfaces,4.5,[25,28,32],[238,241,244]);
+
+    var muted=ensureContrast(mix(text,panel,.36),surfaces,4.5,[45,50,58],[190,198,206]);
 
     var accentEntry=named({accent:140,primary:130,highlight:120,online:110,link:105,blue:100,ingame:90});
     var accent=accentEntry&&accentEntry.color,bestAccent=accent?100:-1;
@@ -237,13 +346,16 @@
       if(score>bestAccent){bestAccent=score;accent=item.color;}
     });
     if (!accent) accent=[26,159,255];
+    accent=ensureContrast(accent,[panel],2.5,[26,95,180],[102,192,244]);
+    var accentText=pickAccentText(accent);
+    var borderAlpha=pickBorderAlpha(panel,edge,3.0);
 
-    var light=!dark,edge=light?[0,0,0]:[255,255,255];
     var palette={
-      bg:rgb(base),panel:rgb(panel),side:rgb(mix(panel,edge,light?.04:.06)),
-      raised:rgb(mix(panel,edge,light?.08:.09)),text:rgb(text),
-      muted:rgb(mix(text,panel,.42)),accent:rgb(accent),
-      border:"rgba("+edge.join(",")+",.14)"
+      bg:rgb(base),panel:rgb(panel),side:rgb(side),
+      raised:rgb(raised),text:rgb(text),
+      muted:rgb(muted),accent:rgb(accent),
+      "accent-text":rgb(accentText),
+      border:"rgba("+edge.join(",")+","+borderAlpha+")"
     };
     _lumenPaletteCache[cacheKey]=palette;
     setPalette(palette);
@@ -300,7 +412,7 @@
       // right with the copy, so the pill slides out of the moon (and back into
       // it) instead of popping up beside it. Lumen accent, same as the buttons.
       "#" + BTN_ID + ":hover,#" + BTN_ID + ".lumen-auto-fix-active{opacity:1;",
-      "background:var(--lumen-theme-accent,#1a9fff);color:#fff;}",
+      "background:var(--lumen-theme-accent,#1a9fff);color:var(--lumen-theme-accent-text,#fff);}",
       "#" + BTN_ID + ":focus-visible{opacity:1;outline:2px solid #66c0f4;outline-offset:1px;}",
       ".lumen-moon-glyph{display:inline-flex;align-items:center;justify-content:center;width:22px;height:22px;flex:0 0 22px;}",
       ".lumen-auto-fix-pill-copy{display:inline-block;max-width:0;margin-left:0;padding:0;overflow:hidden;opacity:0;",
@@ -785,7 +897,7 @@
       ".lumen-channel-option:hover{color:var(--lumen-theme-text,#dcdedf);",
       "background:var(--lumen-theme-raised,rgba(255,255,255,.06));}",
       ".lumen-channel-option:active{transform:scale(.98);}",
-      ".lumen-channel-option.active{color:#fff;background:var(--lumen-theme-accent,#1a9fff);}",
+      ".lumen-channel-option.active{color:var(--lumen-theme-accent-text,#fff);background:var(--lumen-theme-accent,#1a9fff);}",
       ".lumen-channel-option:focus-visible{outline:2px solid var(--lumen-theme-accent,#66c0f4);outline-offset:2px;}",
       ".lumen-channel.busy{opacity:.6;}",
       ".lumen-channel.busy .lumen-channel-option{cursor:wait;pointer-events:none;}",
@@ -912,9 +1024,11 @@
       ".lumen-theme-actions{display:flex;align-items:center;gap:9px;flex-wrap:wrap;}",
       ".lumen-theme-actions input[type=text]{flex:1;min-width:220px;background:#1a1d23;color:#dcdedf;border:1px solid #3d4450;border-radius:3px;padding:8px 10px;font-size:13px;}",
       ".lumen-theme-list{overflow:hidden;border:1px solid rgba(255,255,255,.07);border-radius:6px;background:rgba(0,0,0,.08);}",
-      ".lumen-theme-card{display:flex;align-items:center;gap:16px;padding:14px 16px;border-bottom:1px solid rgba(255,255,255,.06);transition:background-color .16s ease-out;}",
+      ".lumen-theme-card{position:relative;overflow:hidden;display:flex;align-items:center;gap:16px;padding:14px 16px;border-bottom:1px solid rgba(255,255,255,.06);transition:background-color .16s ease-out;}",
       ".lumen-theme-card:last-child{border-bottom:0;}",
       ".lumen-theme-card.active{background:rgba(255,255,255,.04);box-shadow:inset 3px 0 var(--lumen-theme-accent,#1a9fff);}",
+      ".lumen-theme-card.updating:after{content:'';position:absolute;left:0;right:0;bottom:0;height:2px;background:linear-gradient(90deg,transparent,var(--lumen-theme-accent,#1a9fff),transparent);background-size:48% 100%;background-repeat:no-repeat;animation:lumen-theme-sweep 1.1s ease-in-out infinite;}",
+      "@keyframes lumen-theme-sweep{0%{background-position:-60% 0;}100%{background-position:160% 0;}}",
       ".lumen-theme-meta{flex:1;min-width:0;color:#dcdedf;font-size:14px;}",
       ".lumen-theme-title-row{display:flex;align-items:center;gap:8px;min-width:0;}",
       ".lumen-theme-meta .name{font-weight:600;line-height:1.3;}",
@@ -954,6 +1068,11 @@
       ".lumen-theme-customize-footer .lumen-note{max-width:430px;line-height:1.4;}",
       "@media(max-width:700px){.lumen-theme-card{align-items:flex-start;flex-direction:column}.lumen-theme-card-actions{width:100%}.lumen-theme-category-bar{align-items:stretch;flex-direction:column;gap:7px}.lumen-theme-category{width:100%}.lumen-theme-option{grid-template-columns:1fr;gap:10px}.lumen-theme-option-control{justify-content:stretch}.lumen-theme-customize-footer{align-items:flex-start;flex-direction:column}.lumen-theme-customize-footer .lumen-theme-action{align-self:flex-end}}",
       ".lumen-theme-installing{display:flex;align-items:center;gap:10px;color:#b8bcbf;font-size:13px;padding:7px 0;}",
+      ".lumen-theme-modal-loading{display:flex;align-items:center;gap:10px;color:var(--lumen-theme-text,#dcdedf);font-size:13px;padding:14px 0 18px;}",
+      ".lumen-theme-modal-loading .lumen-spin{width:16px;height:16px;border-color:var(--lumen-theme-border,rgba(255,255,255,.2));border-top-color:var(--lumen-theme-accent,#1a9fff);}",
+      ".lumen-theme-action.is-loading,.lumen-cloud-btn.is-loading{display:inline-flex;align-items:center;justify-content:center;gap:7px;cursor:wait;opacity:.85;pointer-events:none;}",
+      ".lumen-theme-action.is-loading .lumen-spin,.lumen-cloud-btn.is-loading .lumen-spin{width:12px;height:12px;border-width:2px;border-color:rgba(255,255,255,.22);border-top-color:currentColor;}",
+      "@media (prefers-reduced-motion:reduce){.lumen-theme-card.updating:after{animation:none;background-position:50% 0;}}",
       "#"+OVERLAY_ID+".lumen-theme-busy{pointer-events:none;}",
       ".lumen-theme-applying{min-height:240px;display:flex;align-items:center;justify-content:center;gap:11px;color:#dcdedf;font-size:14px;font-weight:600;}",
       ".lumen-theme-applying .lumen-spin{width:18px;height:18px;border-color:rgba(255,255,255,.2);border-top-color:var(--lumen-theme-accent,#1a9fff);}",
@@ -971,7 +1090,7 @@
       ".lumen-theme-category-bar,.lumen-theme-option-section{background:var(--lumen-theme-raised,rgba(255,255,255,.025));border-color:var(--lumen-theme-border,rgba(255,255,255,.06));}",
       ".lumen-theme-section,.lumen-about-act{background:var(--lumen-theme-bg,rgba(255,255,255,.03));border-color:var(--lumen-theme-border,rgba(255,255,255,.08));}",
       ".lumen-modal{background:var(--lumen-theme-panel,#23262d);border-color:var(--lumen-theme-border,rgba(0,0,0,.5));}",
-      ".lumen-cloud-btn,.lumen-mbtn.primary,.lumen-theme-action.primary{background:var(--lumen-theme-accent,#1a9fff);border-color:var(--lumen-theme-accent,#1a9fff);}",
+      ".lumen-cloud-btn,.lumen-mbtn.primary,.lumen-theme-action.primary{background:var(--lumen-theme-accent,#1a9fff);border-color:var(--lumen-theme-accent,#1a9fff);color:var(--lumen-theme-accent-text,#fff);}",
       ".lumen-sw input:checked + .sl{background:var(--lumen-theme-accent,#1a9fff);}",
       // Controls and content surfaces use the same resolved palette. Keep these
       // selectors explicit: themes frequently restyle generic Steam controls.

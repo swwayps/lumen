@@ -322,6 +322,197 @@ function assert(condition, message) {
   assert(css.includes(".lumen-game-name,.lumen-about-ver .nm,.lumen-about-act .at") &&
       css.includes("color:var(--lumen-theme-text"),
     "secondary tabs retain hard-coded dark-theme text colors");
+  assert(css.includes("--lumen-theme-accent-text"),
+    "accent buttons do not bind contrasting accent-text foreground");
+}
+
+function wcagLuminance(color) {
+  const linear = color.slice(0, 3).map((v) => {
+    const s = v / 255;
+    return s <= 0.04045 ? s / 12.92 : Math.pow((s + 0.055) / 1.055, 2.4);
+  });
+  return 0.2126 * linear[0] + 0.7152 * linear[1] + 0.0722 * linear[2];
+}
+
+function wcagContrast(a, b) {
+  const x = wcagLuminance(a);
+  const y = wcagLuminance(b);
+  return (Math.max(x, y) + 0.05) / (Math.min(x, y) + 0.05);
+}
+
+function wcagChroma(color) {
+  return (Math.max(color[0], color[1], color[2]) - Math.min(color[0], color[1], color[2])) / 255;
+}
+
+function parseRgba(value) {
+  const nums = String(value || "").match(/[\d.]+/g);
+  if (!nums || nums.length < 3) return null;
+  return [Number(nums[0]), Number(nums[1]), Number(nums[2]), nums[3] == null ? 1 : Number(nums[3])];
+}
+
+function blendOver(fgRgba, bgRgb) {
+  const a = fgRgba[3];
+  return [0, 1, 2].map((i) => Math.round(bgRgb[i] * (1 - a) + fgRgba[i] * a));
+}
+
+function assertWcagPalette(label, values) {
+  const bg = parseColor(values["--lumen-theme-bg"]);
+  const panel = parseColor(values["--lumen-theme-panel"]);
+  const side = parseColor(values["--lumen-theme-side"]);
+  const raised = parseColor(values["--lumen-theme-raised"]);
+  const text = parseColor(values["--lumen-theme-text"]);
+  const muted = parseColor(values["--lumen-theme-muted"]);
+  const accent = parseColor(values["--lumen-theme-accent"]);
+  const accentText = parseColor(values["--lumen-theme-accent-text"]);
+  const borderRgba = parseRgba(values["--lumen-theme-border"]);
+  assert(bg && panel && side && raised && text && muted && accent && accentText && borderRgba,
+    label + ": incomplete adaptive palette");
+
+  for (const [name, surface] of [["bg", bg], ["panel", panel], ["side", side], ["raised", raised]]) {
+    assert(wcagChroma(surface) <= 0.30,
+      label + ": " + name + " surface is overly saturated (chroma=" + wcagChroma(surface).toFixed(2) + ")");
+    const textRatio = wcagContrast(text, surface);
+    assert(textRatio >= 4.5,
+      label + ": primary text contrast on " + name + " failed WCAG AA (" + textRatio.toFixed(2) + ":1)");
+    const mutedRatio = wcagContrast(muted, surface);
+    assert(mutedRatio >= 4.5,
+      label + ": muted text contrast on " + name + " failed WCAG AA (" + mutedRatio.toFixed(2) + ":1)");
+  }
+
+  const accentTextRatio = wcagContrast(accentText, accent);
+  assert(accentTextRatio >= 4.5,
+    label + ": accent button text contrast failed WCAG AA (" + accentTextRatio.toFixed(2) + ":1)");
+
+  const borderBlended = blendOver(borderRgba, panel);
+  const borderRatio = wcagContrast(borderBlended, panel);
+  assert(borderRatio >= 3.0,
+    label + ": border contrast on panel failed WCAG 3:1 (" + borderRatio.toFixed(2) + ":1)");
+}
+
+// Accent-only RootColors (e.g. a theme exposing only --custom-accent-color: #4CB4FF)
+// must never flood modal surfaces with saturated sky-blue or produce unreadable text.
+{
+  const runtime = createRuntime({
+    theme: "accent-only-sky",
+    seed: {
+      theme: "accent-only-sky", revision: "1", colors: [
+        { name: "custom-accent-color", value: "#4CB4FF" },
+      ],
+    },
+  });
+  runtime.context.applyAdaptivePalette();
+  const values = runtime.root.style.values;
+  assertWcagPalette("accent-only-sky", values);
+  assert(same(parseColor(values["--lumen-theme-accent"]), [76, 180, 255]),
+    "accent-only theme lost its sky-blue accent");
+  assert(wcagLuminance(parseColor(values["--lumen-theme-panel"])) < 0.18,
+    "accent-only theme did not keep a calm dark panel surface");
+}
+
+// Explicit saturated sky-blue backgrounds/panels with low-contrast light-blue text.
+{
+  const runtime = createRuntime({
+    theme: "saturated-sky",
+    seed: {
+      theme: "saturated-sky", revision: "1", colors: [
+        { name: "background", value: "#40a9ff" },
+        { name: "panel", value: "#4da6ff" },
+        { name: "text", value: "#85c7ff" },
+        { name: "accent", value: "#40a9ff" },
+      ],
+    },
+  });
+  runtime.context.applyAdaptivePalette();
+  assertWcagPalette("saturated-sky", runtime.root.style.values);
+}
+
+// Bright mid-tone gray theme with bright yellow accent.
+{
+  const runtime = createRuntime({
+    theme: "mid-tone",
+    seed: {
+      theme: "mid-tone", revision: "1", colors: [
+        { name: "background", value: "#7d8590" },
+        { name: "panel", value: "#8c949e" },
+        { name: "text", value: "#68707a" },
+        { name: "accent", value: "#ffd54f" },
+      ],
+    },
+  });
+  runtime.context.applyAdaptivePalette();
+  assertWcagPalette("mid-tone", runtime.root.style.values);
+}
+
+// Neon green background with neon magenta accent.
+{
+  const runtime = createRuntime({
+    theme: "neon-theme",
+    seed: {
+      theme: "neon-theme", revision: "1", colors: [
+        { name: "background", value: "#00ff66" },
+        { name: "panel", value: "#00e65c" },
+        { name: "text", value: "#00cc55" },
+        { name: "accent", value: "#ff00ff" },
+      ],
+    },
+  });
+  runtime.context.applyAdaptivePalette();
+  assertWcagPalette("neon-theme", runtime.root.style.values);
+}
+
+// Pure light theme with low-contrast gray text and bright yellow accent.
+{
+  const runtime = createRuntime({
+    theme: "pure-light",
+    seed: {
+      theme: "pure-light", revision: "1", colors: [
+        { name: "background", value: "#ffffff" },
+        { name: "panel", value: "#f5f5f5" },
+        { name: "text", value: "#cccccc" },
+        { name: "accent", value: "#ffeb3b" },
+      ],
+    },
+  });
+  runtime.context.applyAdaptivePalette();
+  assertWcagPalette("pure-light", runtime.root.style.values);
+}
+
+// Pure dark theme with low-contrast dark text and near-black accent.
+{
+  const runtime = createRuntime({
+    theme: "pure-dark",
+    seed: {
+      theme: "pure-dark", revision: "1", colors: [
+        { name: "background", value: "#000000" },
+        { name: "panel", value: "#0a0a0a" },
+        { name: "text", value: "#222222" },
+        { name: "accent", value: "#101018" },
+      ],
+    },
+  });
+  runtime.context.applyAdaptivePalette();
+  assertWcagPalette("pure-dark", runtime.root.style.values);
+}
+
+// Standard Material 3 CSS variables resolve into calm surfaces + high-contrast ink.
+{
+  const runtime = createRuntime({
+    theme: "md3-vars",
+    seed: { theme: "md3-vars", revision: "1", colors: [{ name: "custom-accent-color", value: "#4CB4FF" }] },
+    rootVariables: {
+      "--md-sys-color-background": "rgb(17, 19, 24)",
+      "--md-sys-color-surface-container": "rgb(29, 32, 36)",
+      "--md-sys-color-on-surface": "rgb(226, 226, 233)",
+      "--md-sys-color-primary": "rgb(170, 199, 255)",
+    },
+  });
+  runtime.context.applyAdaptivePalette();
+  const values = runtime.root.style.values;
+  assert(same(parseColor(values["--lumen-theme-bg"]), [17, 19, 24]),
+    "MD3 background variable was not picked up");
+  assert(same(parseColor(values["--lumen-theme-panel"]), [29, 32, 36]),
+    "MD3 surface-container variable was not picked up");
+  assertWcagPalette("md3-vars", values);
 }
 
 console.log("test_adaptive_palette: ok");

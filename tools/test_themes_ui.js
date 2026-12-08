@@ -288,6 +288,151 @@ function findByClass(root, name) {
   if (!findByClass(genericCustom, "lumen-theme-color")) {
     throw new Error("FAIL: RootColors category did not render a color control");
   }
+
+  // Update button shows immediate loading spinner, guards against double-clicks,
+  // recovers cleanly on error, and refreshes the list on success.
+  {
+    let resolveUpdate, rejectUpdate;
+    let updateCalls = 0;
+    let statusCalls = 0;
+    themeState = {
+      success: true,
+      config: { enabled: true, active: "minimal-dark", allow_javascript: true, preferences: {} },
+      themes: [
+        { native: "minimal-dark", name: "Minimal Dark", version: "5.7.1", updateable: true, configurable: false },
+        { native: "space-theme", name: "SpaceTheme", version: "1.0.0", updateable: true, configurable: false },
+      ],
+    };
+    context.themeCall = (fn) => {
+      if (fn === "LumenThemesStatus") {
+        statusCalls++;
+        return Promise.resolve(JSON.stringify(themeState));
+      }
+      if (fn === "LumenThemesUpdate") {
+        updateCalls++;
+        return new Promise((res, rej) => { resolveUpdate = res; rejectUpdate = rej; });
+      }
+      return Promise.resolve(JSON.stringify({ success: true }));
+    };
+
+    const uBody = new El("div");
+    context.renderThemes(uBody);
+    await new Promise((resolve) => setImmediate(resolve));
+    const spaceName = findByText(uBody, "SpaceTheme v1.0.0");
+    const spaceCard = spaceName.parentElement.parentElement.parentElement;
+    const updateBtn = findByText(spaceCard, "Update");
+    if (!updateBtn) throw new Error("FAIL: Update button missing on updateable theme");
+
+    // First click enters loading state immediately.
+    updateBtn.click();
+    if (!updateBtn.disabled || !updateBtn.className.includes("is-loading")) {
+      throw new Error("FAIL: Update button did not enter disabled loading state");
+    }
+    if (!findByClass(updateBtn, "lumen-spin") || !updateBtn.textContent.includes("Updating")) {
+      throw new Error("FAIL: Update button lacks spinner or Updating label");
+    }
+    if (!spaceCard.className.includes("updating")) {
+      throw new Error("FAIL: theme card lacks updating indicator class");
+    }
+    // Double-click while in flight must be ignored.
+    updateBtn.click();
+    if (updateCalls !== 1) {
+      throw new Error("FAIL: double-click on Update triggered duplicate RPC calls");
+    }
+
+    // Error recovery restores button and card cleanly.
+    rejectUpdate(new Error("network timeout"));
+    await new Promise((resolve) => setImmediate(resolve));
+    await new Promise((resolve) => setImmediate(resolve));
+    if (updateBtn.disabled || updateBtn.className.includes("is-loading")) {
+      throw new Error("FAIL: Update button stayed disabled/loading after error");
+    }
+    if (spaceCard.className.includes("updating")) {
+      throw new Error("FAIL: card kept updating class after error");
+    }
+    if (updateBtn.textContent !== "Update" || !findByClass(uBody, "lumen-err")) {
+      throw new Error("FAIL: Update error did not restore label or show error banner");
+    }
+
+    // Retry succeeds and refreshes list.
+    const statusBefore = statusCalls;
+    updateBtn.click();
+    resolveUpdate(JSON.stringify({ success: true }));
+    await new Promise((resolve) => setImmediate(resolve));
+    await new Promise((resolve) => setImmediate(resolve));
+    if (statusCalls <= statusBefore) {
+      throw new Error("FAIL: successful Update did not refresh the themes list");
+    }
+  }
+
+  // Find theme shows immediate loading feedback (button + modal), guards double-click,
+  // populates modal on success, and displays error cleanly on failure.
+  {
+    let resolveLookup, rejectLookup;
+    let lookupCalls = 0;
+    document.body.children = [];
+    context.themeCall = (fn) => {
+      if (fn === "LumenThemesStatus") return Promise.resolve(JSON.stringify(themeState));
+      if (fn === "LumenThemesLookup") {
+        lookupCalls++;
+        return new Promise((res, rej) => { resolveLookup = res; rejectLookup = rej; });
+      }
+      return Promise.resolve(JSON.stringify({ success: true }));
+    };
+
+    const fBody = new El("div");
+    context.renderThemes(fBody);
+    await new Promise((resolve) => setImmediate(resolve));
+    const findBtn = findByText(fBody, "Find theme");
+    findBtn.click();
+
+    if (!findBtn.disabled || !findBtn.className.includes("is-loading") || !findByClass(findBtn, "lumen-spin")) {
+      throw new Error("FAIL: Find theme button did not enter loading state immediately");
+    }
+    const modalBack = findByClass(document.body, "lumen-modal-back");
+    if (!modalBack || !findByClass(modalBack, "lumen-theme-modal-loading") || !findByClass(modalBack, "lumen-spin")) {
+      throw new Error("FAIL: Find theme did not immediately open loading modal with spinner");
+    }
+    // Double-click guard while lookup is pending.
+    findBtn.click();
+    if (lookupCalls !== 1) {
+      throw new Error("FAIL: double-click on Find theme triggered duplicate lookup RPCs");
+    }
+
+    // Resolve lookup -> populates modal and restores button.
+    resolveLookup(JSON.stringify({
+      success: true,
+      theme: { name: "Material", author: "kuska1", description: "Material 3 theme." },
+    }));
+    await new Promise((resolve) => setImmediate(resolve));
+    await new Promise((resolve) => setImmediate(resolve));
+    if (findBtn.disabled || findBtn.className.includes("is-loading") || findBtn.textContent !== "Find theme") {
+      throw new Error("FAIL: Find theme button did not restore after lookup resolved");
+    }
+    if (!findByText(modalBack, "Material") || !findByText(modalBack, "Download and install")) {
+      throw new Error("FAIL: lookup modal did not populate resolved theme details");
+    }
+
+    // Close first modal and verify error recovery on failed lookup.
+    const cancelBtn = findByText(modalBack, "Cancel");
+    cancelBtn.click();
+    if (findByClass(document.body, "lumen-modal-back")) {
+      throw new Error("FAIL: Cancel did not close lookup modal");
+    }
+
+    findBtn.click();
+    const errModal = findByClass(document.body, "lumen-modal-back");
+    rejectLookup(new Error("theme not found"));
+    await new Promise((resolve) => setImmediate(resolve));
+    await new Promise((resolve) => setImmediate(resolve));
+    if (findBtn.disabled || findBtn.textContent !== "Find theme") {
+      throw new Error("FAIL: Find theme button did not recover after lookup error");
+    }
+    if (!findByClass(errModal, "lumen-err") || !errModal.textContent.includes("theme not found")) {
+      throw new Error("FAIL: lookup modal did not show error state on failure");
+    }
+  }
+
   console.log("test_themes_ui: ok");
 })().catch((error) => {
   console.error(error.message || error);
