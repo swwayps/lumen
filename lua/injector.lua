@@ -1142,7 +1142,8 @@ function Conn:drain()
         elseif m.method == "Fetch.requestPaused" then
           local params = m.params or {}
           local url = params.request and params.request.url or ""
-          if self.assets and self.assets.virtual_provider then
+          if self.assets and self.assets.virtual_provider
+              and url:find("^https://lumen%-theme%.local/") then
             -- Theme virtual asset (lumen-theme.local): fulfill from the provider.
             local ok_asset, bytes, mime = pcall(self.assets.virtual_provider, url)
             if ok_asset and bytes then

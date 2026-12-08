@@ -154,8 +154,13 @@ local function effective_patches(manifest)
   return out
 end
 
+local function is_safe_css_value(v)
+  if type(v) ~= "string" then return false end
+  return not v:find("[;}\r\n]")
+end
+
 local function add_asset(out, seen, root, kind, path, affects)
-  if type(path) ~= "string" then return end
+  if type(path) ~= "string" or not themes.validate_rel(path) then return end
   local key = kind .. "\0" .. path
   if seen[key] then
     local asset, have = seen[key], {}
@@ -195,15 +200,22 @@ local function condition_assets(manifest, prefs, root, out, seen, allow_js)
   for _, name in ipairs(names) do
     local c = manifest.Conditions[name]
     local choice = prefs[name] or c.default
-    if type(c.slider) == "table" and type(c.slider.cssVariable) == "string" then
-      local value = tonumber(choice) or tonumber(c.default)
-      if value then
-        local min, max = tonumber(c.slider.min), tonumber(c.slider.max)
-        if min and value < min then value = min end
-        if max and value > max then value = max end
-        out[#out+1] = { kind="css", path="__lumen-slider-" .. name,
-          body=":root{" .. c.slider.cssVariable .. ":" .. tostring(value) .. tostring(c.slider.unit or "") .. ";}",
-          affects={".*"} }
+    if type(c.slider) == "table" and type(c.slider.cssVariable) == "string"
+        and c.slider.cssVariable:match("^%-%-[%w_-]+$") then
+      local unit = c.slider.unit == nil and "" or c.slider.unit
+      if type(unit) == "string" and unit:match("^[%a%%]*$") then
+        local value = tonumber(choice) or tonumber(c.default)
+        if value then
+          local min, max = tonumber(c.slider.min), tonumber(c.slider.max)
+          if min and value < min then value = min end
+          if max and value > max then value = max end
+          local css_val = tostring(value) .. unit
+          if is_safe_css_value(css_val) then
+            out[#out+1] = { kind="css", path="__lumen-slider-" .. name,
+              body=":root{" .. c.slider.cssVariable .. ":" .. css_val .. ";}",
+              affects={".*"} }
+          end
+        end
       end
     end
     local value = type(c.values) == "table" and c.values[choice]
@@ -222,13 +234,13 @@ end
 -- custom-property naming convention a theme happens to use.
 local function palette_seed(manifest, dir, prefs)
   local out = json.array({})
-  if type(manifest.RootColors) ~= "string" then return out end
+  if type(manifest.RootColors) ~= "string" or not themes.validate_rel(manifest.RootColors) then return out end
   local css = read(dir .. "/" .. manifest.RootColors)
   if not css then return out end
   local chosen = type(prefs.__rootcolors) == "table" and prefs.__rootcolors or {}
   for name, default in css:gmatch("%-%-([%w_-]+)%s*:%s*([^;]+);") do
     default = default:match("^%s*(.-)%s*$")
-    local value = type(chosen[name]) == "string" and chosen[name] or default
+    local value = is_safe_css_value(chosen[name]) and chosen[name] or default
     out[#out+1] = { name=name, value=value }
   end
   return out
@@ -260,12 +272,12 @@ function engine.build(config, root)
     -- allowed to reuse the same file for both; only the Steam-WebKit use is
     -- browser-only, while its other role must still reach native popups.
     local path = manifest["Steam-WebKit"]
-    if read(dir .. "/" .. path, true) then
+    if themes.validate_rel(path) and read(dir .. "/" .. path, true) then
       assets[#assets+1] = { kind="css", path=path,
         affects={ "https?://" }, browserOnly=true }
     end
   end
-  if type(manifest.RootColors) == "string" then
+  if type(manifest.RootColors) == "string" and themes.validate_rel(manifest.RootColors) then
     add_asset(assets, seen, dir, "css", manifest.RootColors, { ".*" })
     local chosen = prefs.__rootcolors
     if type(chosen) == "table" then
@@ -273,7 +285,7 @@ function engine.build(config, root)
       table.sort(names)
       local rules = {}
       for _, name in ipairs(names) do
-        if tostring(name):match("^[%w_-]+$") and type(chosen[name]) == "string" then
+        if tostring(name):match("^[%w_-]+$") and is_safe_css_value(chosen[name]) then
           rules[#rules+1] = "--" .. name .. ":" .. chosen[name] .. ";"
         end
       end
@@ -341,7 +353,7 @@ function engine.build(config, root)
     if type(url) ~= "string" or url:sub(1,#prefix) ~= prefix then return nil, "not found" end
     local rel = url_decode_path(url:sub(#prefix+1):gsub("[?#].*$", ""))
     local safe = normalize("", rel)
-    if not safe or safe ~= rel then return nil, "unsafe path" end
+    if not safe or safe ~= rel or not themes.validate_rel(safe) then return nil, "unsafe path" end
     if safe == bootstrap_path and bootstrap_body then
       return bootstrap_body, "text/javascript; charset=utf-8"
     end
@@ -355,7 +367,7 @@ function engine.build(config, root)
   for _, asset in ipairs(assets) do
     if asset.kind == "css" and not asset.browserOnly then
       local body = asset.body
-      if not body and asset.path then
+      if not body and asset.path and themes.validate_rel(asset.path) then
         local raw = read(dir .. "/" .. asset.path, true)
         if raw then body = bundle_css(dir, asset.path, raw, POPUP_ASSET_PREFIX,
           nil, nil, false, popup_asset_suffix) end

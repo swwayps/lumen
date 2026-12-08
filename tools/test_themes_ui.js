@@ -219,11 +219,41 @@ function findByClass(root, name) {
     throw new Error("FAIL: slider or section metadata is not rendered generically");
   }
 
+  const findBtn = findByText(body, "Find theme");
+  if (!findBtn || findBtn.tagName !== "BUTTON") {
+    throw new Error("FAIL: Find theme action must be a focusable button for gamepad navigation");
+  }
+
   browse.click();
   await new Promise((resolve) => setImmediate(resolve));
   if (!calls.includes("LumenThemesOpenFolder")) {
     throw new Error("FAIL: folder action did not open the managed themes folder");
   }
+
+  // Removing the active theme triggers a config reset + JSContext reload.
+  const removeCallsBefore = calls.length;
+  remove.click();
+  await new Promise((resolve) => setImmediate(resolve));
+  await new Promise((resolve) => setImmediate(resolve));
+  const afterRemove = calls.slice(removeCallsBefore);
+  if (!afterRemove.includes("LumenThemesRemove") ||
+      !afterRemove.includes("LumenThemesSetConfig") ||
+      !afterRemove.includes("__lumenRestartJSContext")) {
+    throw new Error("FAIL: removing an active theme must clean up config and restart JSContext");
+  }
+
+  // PT-BR localization matches pickLang() ("pt-BR") and localizes author labels.
+  context.pickLang = () => "pt-BR";
+  const ptBody = new El("div");
+  context.renderThemes(ptBody);
+  await new Promise((resolve) => setImmediate(resolve));
+  if (context.themeStrings().tab !== "Temas" || !findByText(ptBody, "Buscar tema")) {
+    throw new Error("FAIL: pt-BR locale must resolve Portuguese theme strings");
+  }
+  if (!findByText(ptBody, "Por SaiyajinK")) {
+    throw new Error("FAIL: author prefix must be localized in pt-BR");
+  }
+  context.pickLang = () => "en";
 
   // Millennium themes are not required to define tab/section metadata and may
   // expose only RootColors. Both shapes need useful generic fallbacks.

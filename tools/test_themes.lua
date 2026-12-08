@@ -274,4 +274,118 @@ do
   fs.remove_all(root)
 end
 
+-- Review fixes: manifest path traversal, ZIP symlink pre-check, CSS injection
+-- hardening, HTTPS-only download policy, and stale-config-safe override consume.
+do
+  assert(not themes.validate_manifest({ name="T", author="A", description="D",
+    RootColors="../escape.css" }), "RootColors rejects traversal")
+  assert(not themes.validate_manifest({ name="T", author="A", description="D",
+    ["Steam-WebKit"]="/etc/passwd" }), "Steam-WebKit rejects absolute paths")
+  assert(not themes.validate_manifest({ name="T", author="A", description="D",
+    Conditions={ Mode={ values={ on={ TargetCss={ src="../bad.css" } } } } } }),
+    "Conditions TargetCss.src rejects traversal")
+  assert(not themes.validate_manifest({ name="T", author="A", description="D",
+    Conditions={ Mode={ values={ on={ TargetJs={ src="sub\\bad.js" } } } } } }),
+    "Conditions TargetJs.src rejects backslashes")
+
+  -- ZIP symlink pre-check before extraction.
+  local tmp = "/tmp/lumen-theme-zip-sec-" .. tostring(os.time())
+  fs.create_directories(tmp)
+  local zpath = tmp .. "/symlink.zip"
+  local py_rc = os.execute("python3 -c 'import zipfile; zf=zipfile.ZipFile(\"" .. zpath .. "\",\"w\"); "
+    .. "zf.writestr(\"t/skin.json\",\"{\\\"name\\\":\\\"T\\\",\\\"author\\\":\\\"A\\\",\\\"description\\\":\\\"D\\\"}\"); "
+    .. "zi=zipfile.ZipInfo(\"t/link\"); zi.create_system=3; zi.external_attr=(0o120777<<16); "
+    .. "zf.writestr(zi,\"/etc/passwd\"); zf.close()'")
+  if py_rc == true or py_rc == 0 then
+    local ok, err = themes.import_zip(zpath, nil, tmp .. "/root")
+    assert(not ok and tostring(err):find("symbolic links", 1, true),
+      "import_zip rejects symlink entries before extraction: " .. tostring(err))
+  end
+  fs.remove_all(tmp)
+
+  -- CSS injection hardening for slider and RootColors values.
+  local css_root = "/tmp/lumen-theme-css-sec-" .. tostring(os.time())
+  local css_dir = css_root .. "/SecTheme"
+  fs.create_directories(css_dir)
+  local mf = assert(io.open(css_dir .. "/skin.json", "w"))
+  mf:write(json.encode({
+    name="SecTheme", author="A", description="D",
+    RootColors="colors.css",
+    Conditions={
+      BadVar={ default=4, slider={ cssVariable="--x;body{display:none}", min=0, max=10, unit="px" } },
+      BadUnit={ default=4, slider={ cssVariable="--good-var", min=0, max=10, unit="px;body{color:red}" } },
+      GoodSlider={ default=8, slider={ cssVariable="--radius", min=0, max=16, unit="px" } },
+    },
+  }))
+  mf:close()
+  local cf = assert(io.open(css_dir .. "/colors.css", "w"))
+  cf:write(":root{--accent:#112233;--bg:#000000;}")
+  cf:close()
+  local rt = assert(engine.build({
+    enabled=true, allow_javascript=false, active="SecTheme",
+    preferences={ SecTheme={ __rootcolors={
+      accent="#123;body{display:none}",
+      bg="#222222",
+    } } },
+    origins={ SecTheme={ commit="sec1" } },
+  }, css_root))
+  assert(not rt.popup_hook:find("display:none", 1, true), "malicious CSS variable/value is stripped")
+  assert(not rt.popup_hook:find("color:red", 1, true), "malicious slider unit is stripped")
+  assert(rt.popup_hook:find("--radius:8px;", 1, true), "valid slider CSS variable is emitted")
+  assert(rt.popup_hook:find("--bg:#222222;", 1, true), "valid RootColors override is emitted")
+  fs.remove_all(css_root)
+
+  -- Remote download URL hardening: reject http:// and pass https_only + max_bytes.
+  local dl_opts
+  local http_bad = {
+    get = function(url, opts)
+      if url:find("/api/v2/details/", 1, true) then
+        return { status=200, body=json.encode({ name="T", skin_data={ name="T", author="A",
+          description="D", github={ owner="O", repo_name="R" } } }) }
+      end
+      dl_opts = opts
+      return { status=500, body="" }
+    end,
+    post = function()
+      return { status=200, body=json.encode({ data={ download="http://insecure.invalid/theme.zip", latestHash="h1" } }) }
+    end,
+  }
+  local ok_http, err_http = themes.install_id("zQndv1rI0FXLh3QTRgOL", { http=http_bad })
+  assert(not ok_http and tostring(err_http):find("https://", 1, true),
+    "install_id rejects non-https download URLs")
+  assert(dl_opts == nil, "insecure download URL is rejected before http.get")
+
+  local http_opts_check = {
+    get = function(url, opts)
+      if url:find("/api/v2/details/", 1, true) then
+        return { status=200, body=json.encode({ name="T", skin_data={ name="T", author="A",
+          description="D", github={ owner="O", repo_name="R" } } }) }
+      end
+      dl_opts = opts
+      return { status=500, body="" }
+    end,
+    post = function()
+      return { status=200, body=json.encode({ data={ download="https://secure.invalid/theme.zip", latestHash="h1" } }) }
+    end,
+  }
+  themes.install_id("zQndv1rI0FXLh3QTRgOL", { http=http_opts_check })
+  assert(dl_opts and dl_opts.https_only == true and dl_opts.max_bytes == 96 * 1024 * 1024,
+    "install_id passes https_only=true and max_bytes=96MiB to http.get")
+
+  -- consume_default_override re-reads current themes.json instead of writing stale config.
+  local ov_path = "/tmp/lumen-theme-stale-override-" .. tostring(os.time()) .. ".json"
+  local f1 = assert(io.open(ov_path, "w"))
+  f1:write('{"enabled":true,"active":"OldTheme","force_default_theme":true}')
+  f1:close()
+  local stale = themes.load_config(ov_path)
+  local f2 = assert(io.open(ov_path, "w"))
+  f2:write('{"enabled":true,"active":"NewTheme","force_default_theme":true}')
+  f2:close()
+  assert(themes.consume_default_override(stale, ov_path))
+  local after = themes.load_config(ov_path)
+  eq(after.force_default_theme, false, "override flag is cleared")
+  eq(after.active, "NewTheme", "newer themes.json changes are preserved when consuming override")
+  os.remove(ov_path)
+end
+
 print("test_themes: ok")

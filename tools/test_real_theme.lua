@@ -4,7 +4,10 @@ local themes = require("themes")
 local engine = require("themeengine")
 
 local zip, root = os.getenv("LUMEN_THEME_ZIP"), os.getenv("LUMEN_THEME_ROOT")
-assert(zip and root, "set LUMEN_THEME_ZIP and LUMEN_THEME_ROOT")
+if not zip or not root then
+  print("SKIP: set LUMEN_THEME_ZIP and LUMEN_THEME_ROOT to run")
+  os.exit(0)
+end
 local installed = assert(themes.import_zip(zip, nil, root))
 local runtime = assert(engine.build({ enabled=true, allow_javascript=true,
   active=installed.native, preferences={}, origins={

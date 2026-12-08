@@ -823,6 +823,10 @@ do
       status = 200, body = "binary", content_type = "application/octet-stream",
     }) == nil,
     "non-HTML documents are rejected")
+
+  local injector_src = assert(io.open("lua/injector.lua", "r")):read("*a")
+  assert_true(injector_src:find('if self.assets and self.assets.virtual_provider%s+and url:find%("%^https://lumen%%%-theme%%.local/"%)'),
+    "virtual_provider only intercepts lumen-theme.local URLs so anonymous_web requests are never hijacked with 404")
 end
 
 print("test_inject: ALL PASS")

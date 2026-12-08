@@ -14,9 +14,10 @@
       apply:"Apply changes", applyHint:"Changes take effect after the Steam interface reloads.",
       category:"Category", general:"General", themeColors:"Theme colors",
       loading:"Loading themes…", none:"No themes installed yet.", error:"Theme operation failed: ",
-      confirm:"Install", cancel:"Cancel", downloading:"Downloading and installing…", reload:"Applying theme…"
+      confirm:"Install", cancel:"Cancel", downloading:"Downloading and installing…", reload:"Applying theme…",
+      by:"By "
     },
-    pt: {
+    "pt-BR": {
       tab:"Temas", title:"Temas", enable:"Ativar temas",
       enableDesc:"Os temas ficam completamente inativos enquanto esta opção estiver desligada.",
       js:"Permitir JavaScript dos temas",
@@ -29,13 +30,15 @@
       apply:"Aplicar alterações", applyHint:"As alterações entram em vigor após recarregar a interface da Steam.",
       category:"Categoria", general:"Geral", themeColors:"Cores do tema",
       loading:"Carregando temas…", none:"Nenhum tema instalado ainda.", error:"Falha na operação do tema: ",
-      confirm:"Instalar", cancel:"Cancelar", downloading:"Baixando e instalando…", reload:"Aplicando tema…"
+      confirm:"Instalar", cancel:"Cancelar", downloading:"Baixando e instalando…", reload:"Aplicando tema…",
+      by:"Por "
     }
   };
   function themeStrings(){ return THEME_S[pickLang()] || THEME_S.en; }
 
   function themeButton(label, click, secondary) {
-    var b=document.createElement("div"); b.className="lumen-cloud-btn"+(secondary?" secondary":"");
+    var b=document.createElement("button"); b.type="button";
+    b.className="lumen-cloud-btn"+(secondary?" secondary":"");
     b.textContent=label; b.addEventListener("click",click); return b;
   }
   function themeAction(label, click, kind) {
@@ -77,7 +80,7 @@
     var modal=document.createElement("div");modal.className="lumen-modal";
     var title=document.createElement("div");title.className="mt";title.textContent=theme.name;
     var desc=document.createElement("div");desc.className="mb";desc.style.whiteSpace="pre-wrap";
-    desc.textContent=(theme.author?"By "+theme.author+"\n\n":"")+(theme.description||"");
+    desc.textContent=(theme.author?S.by+theme.author+"\n\n":"")+(theme.description||"");
     var row=document.createElement("div");row.className="mrow";
     var cancel=document.createElement("div");cancel.className="lumen-mbtn";cancel.textContent=S.cancel;
     var install=document.createElement("div");install.className="lumen-mbtn primary";install.textContent=S.install;
@@ -146,13 +149,13 @@
         name.textContent=isDefault?S.steamDefault:theme.name+(theme.version?" v"+theme.version:"");titleRow.appendChild(name);
         if(active){var status=document.createElement("span");status.className="lumen-theme-status";status.textContent=S.active;titleRow.appendChild(status)}
         meta.appendChild(titleRow);
-        if(!isDefault&&theme.author){var author=document.createElement("div");author.className="author";author.textContent="By "+theme.author;meta.appendChild(author)}
+        if(!isDefault&&theme.author){var author=document.createElement("div");author.className="author";author.textContent=S.by+theme.author;meta.appendChild(author)}
         if(!isDefault&&theme.description){var description=document.createElement("div");description.className="description";description.textContent=theme.description;meta.appendChild(description)}
         card.appendChild(meta);
         var actions=document.createElement("div");actions.className="lumen-theme-card-actions";
         if(!active){actions.appendChild(themeAction(S.use,function(){applyThemeConfig({active:isDefault?false:theme.native},body).catch(function(e){themeError(body,e)})},"primary"))}
         if(!isDefault&&theme.updateable){actions.appendChild(themeAction(S.update,function(){themeCall("LumenThemesUpdate",{native:theme.native}).then(parseThemeReply).then(function(){if(active)return applyThemeConfig({},body);refresh()}).catch(function(e){themeError(body,e)})},"neutral"))}
-        if(!isDefault){actions.appendChild(themeAction(S.remove,function(){themeCall("LumenThemesRemove",{native:theme.native}).then(parseThemeReply).then(refresh).catch(function(e){themeError(body,e)})},"danger"))}
+        if(!isDefault){actions.appendChild(themeAction(S.remove,function(){themeCall("LumenThemesRemove",{native:theme.native}).then(parseThemeReply).then(function(){if(active)return applyThemeConfig({active:false},body);refresh()}).catch(function(e){themeError(body,e)})},"danger"))}
         card.appendChild(actions);themeList.appendChild(card);
       }
       appendThemeCard({},true);

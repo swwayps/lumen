@@ -223,4 +223,29 @@ do
   assert_true(#routed == 1, "untitled main shell routed")
 end
 
+-- 15. Composing a theme channel onto a Store channel preserves anonymous_web
+-- and propagates bypass_csp in both directions.
+do
+  local vp = function() return "body{}", "text/css" end
+  local targets = {{
+    title = "Steam Store",
+    url = "https://store.steampowered.com/app/440",
+    webSocketDebuggerUrl = "ws://localhost/devtools/page/store",
+  }}
+  local routed = cdp.route_targets(targets, {
+    { urls = { "store.steampowered.com" }, assets = { js = { "menu" }, anonymous_web = true } },
+    { all = true, compose = true, assets = { css = { "theme" }, bypass_csp = true, virtual_provider = vp } },
+  })
+  assert_true(#routed == 1, "store target routed once")
+  assert_true(routed[1].assets.anonymous_web == true, "anonymous_web survives theme composition")
+  assert_true(routed[1].assets.bypass_csp == true, "bypass_csp propagates from composed theme channel")
+  assert_true(routed[1].assets.virtual_provider == vp, "virtual_provider attaches from composed theme channel")
+
+  local routed_base_csp = cdp.route_targets(targets, {
+    { urls = { "store.steampowered.com" }, assets = { js = { "menu" }, bypass_csp = true } },
+    { all = true, compose = true, assets = { css = { "theme" } } },
+  })
+  assert_true(routed_base_csp[1].assets.bypass_csp == true, "base bypass_csp survives composition")
+end
+
 print("test_cdp: ALL PASS")

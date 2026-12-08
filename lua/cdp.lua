@@ -165,7 +165,9 @@ function cdp.route_targets(targets, channels)
             if not routed._composed then
               local base = routed.assets or {}
               local copied = { polyfill=base.polyfill, css={}, js={}, deferred_js={},
-                virtual_provider=base.virtual_provider }
+                virtual_provider=base.virtual_provider,
+                anonymous_web=base.anonymous_web,
+                bypass_csp=base.bypass_csp }
               for _, css in ipairs(base.css or {}) do copied.css[#copied.css+1] = css end
               for _, js in ipairs(base.js or {}) do copied.js[#copied.js+1] = js end
               for _, js in ipairs(base.deferred_js or {}) do
@@ -184,6 +186,9 @@ function cdp.route_targets(targets, channels)
             end
             if ch.assets and ch.assets.virtual_provider then
               routed.assets.virtual_provider = ch.assets.virtual_provider
+            end
+            if ch.assets and ch.assets.bypass_csp then
+              routed.assets.bypass_csp = true
             end
           end
         end

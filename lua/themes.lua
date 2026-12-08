@@ -146,12 +146,16 @@ function themes.save_config(cfg, path)
 end
 
 function themes.consume_default_override(cfg, path)
-  if type(cfg) ~= "table" or cfg.force_default_theme ~= true then
+  if type(cfg) == "string" and path == nil then
+    path = cfg
+    cfg = nil
+  end
+  local current = themes.load_config(path)
+  if current.force_default_theme ~= true then
     return true, false
   end
-  local next_cfg = clone(cfg)
-  next_cfg.force_default_theme = false
-  local ok, err = themes.save_config(next_cfg, path)
+  current.force_default_theme = false
+  local ok, err = themes.save_config(current, path)
   if not ok then return nil, err end
   return true, true
 end
@@ -171,6 +175,8 @@ local function validate_rel(path)
   return path
 end
 
+themes.validate_rel = validate_rel
+
 local function validate_targets(value)
   if type(value) == "string" then return validate_rel(value) end
   if type(value) ~= "table" then return nil, "unsafe asset path" end
@@ -189,6 +195,14 @@ function themes.validate_manifest(data)
   for _, key in ipairs({ "name", "author", "description" }) do
     if type(data[key]) ~= "string" then return nil, "skin.json missing string " .. key end
   end
+  if data.RootColors ~= nil then
+    local _, err = validate_rel(data.RootColors)
+    if err then return nil, "RootColors: " .. err end
+  end
+  if data["Steam-WebKit"] ~= nil then
+    local _, err = validate_rel(data["Steam-WebKit"])
+    if err then return nil, "Steam-WebKit: " .. err end
+  end
   if data.Patches ~= nil and type(data.Patches) ~= "table" then return nil, "Patches must be an array" end
   for i, patch in ipairs(data.Patches or {}) do
     if type(patch) ~= "table" or type(patch.MatchRegexString) ~= "string" then
@@ -197,6 +211,27 @@ function themes.validate_manifest(data)
     for _, key in ipairs({ "TargetCss", "TargetJs" }) do
       if patch[key] ~= nil then
         local _, err = validate_targets(patch[key]); if err then return nil, "Patches[" .. i .. "]." .. key .. ": " .. err end
+      end
+    end
+  end
+  if data.Conditions ~= nil then
+    if type(data.Conditions) ~= "table" then return nil, "Conditions must be an object" end
+    for cname, cond in pairs(data.Conditions) do
+      if type(cond) == "table" and type(cond.values) == "table" then
+        for vname, val in pairs(cond.values) do
+          if type(val) == "table" then
+            for _, key in ipairs({ "TargetCss", "TargetJs" }) do
+              local target = val[key]
+              if type(target) == "table" and target.src ~= nil then
+                local _, err = validate_rel(target.src)
+                if err then
+                  return nil, "Conditions." .. tostring(cname) .. ".values." .. tostring(vname)
+                    .. "." .. key .. ".src: " .. err
+                end
+              end
+            end
+          end
+        end
       end
     end
   end
@@ -394,26 +429,50 @@ function themes.import_zip(zip, origin, root)
   fs.create_directories(root)
   local stage = unique_temp(root)
   fs.create_directories(stage)
-  local list_cmd = "unzip -Z1 " .. shell_quote(zip)
+  local list_cmd = "unzip -Zl " .. shell_quote(zip)
   local p = io.popen(list_cmd, "r")
   if not p then fs.remove_all(stage); return nil, "unzip is not available" end
-  local count = 0
-  for name in p:lines() do
-    count = count + 1
-    if count > 4096 or name:sub(1, 1) == "/" or name:find("\\", 1, true) then
-      p:close(); fs.remove_all(stage); return nil, "unsafe ZIP contents"
-    end
-    for part in name:gmatch("[^/]+") do
-      if part == ".." then p:close(); fs.remove_all(stage); return nil, "unsafe ZIP path" end
+  local count, total, expected = 0, 0, nil
+  for line in p:lines() do
+    local header_count = line:match("number of entries:%s*(%d+)")
+    if header_count then
+      expected = tonumber(header_count)
+    else
+      local mode, usize_str, name = line:match("^(%S+)%s+%S+%s+%S+%s+(%d+)%s+%S+%s+%d+%s+%S+%s+%S+%s+%S+%s(.+)$")
+      if mode and name then
+        count = count + 1
+        if count > 4096 then
+          p:close(); fs.remove_all(stage); return nil, "theme contains too many files"
+        end
+        if mode:sub(1, 1) == "l" then
+          p:close(); fs.remove_all(stage); return nil, "symbolic links are not allowed in themes"
+        end
+        local usize = tonumber(usize_str) or 0
+        if usize > 32 * 1024 * 1024 then
+          p:close(); fs.remove_all(stage); return nil, "theme contains a file larger than 32 MiB"
+        end
+        total = total + usize
+        if total > 256 * 1024 * 1024 then
+          p:close(); fs.remove_all(stage); return nil, "theme is larger than 256 MiB"
+        end
+        if name:sub(1, 1) == "/" or name:find("\\", 1, true) or name:find("[%z%c]") then
+          p:close(); fs.remove_all(stage); return nil, "unsafe ZIP contents"
+        end
+        for part in name:gmatch("[^/]+") do
+          if part == ".." then p:close(); fs.remove_all(stage); return nil, "unsafe ZIP path" end
+        end
+      end
     end
   end
-  if p:close() == nil then fs.remove_all(stage); return nil, "invalid ZIP archive" end
+  if p:close() == nil or count == 0 or (expected and count ~= expected) then
+    fs.remove_all(stage); return nil, "invalid ZIP archive"
+  end
   local rc = os.execute("unzip -qq " .. shell_quote(zip) .. " -d " .. shell_quote(stage))
   if not (rc == true or rc == 0) then fs.remove_all(stage); return nil, "failed to extract ZIP" end
+  local safe, serr = validate_tree(stage)
+  if not safe then fs.remove_all(stage); return nil, serr end
   local dir = find_theme_dir(stage)
   if not dir then fs.remove_all(stage); return nil, "ZIP does not contain one theme with skin.json" end
-  local safe, serr = validate_tree(dir)
-  if not safe then fs.remove_all(stage); return nil, serr end
   local installed, err = themes.import_folder(dir, origin, root)
   fs.remove_all(stage)
   return installed, err
@@ -432,7 +491,10 @@ function themes.install_id(id, deps)
   if tonumber(r.status) ~= 200 or type(data) ~= "table" or type(data.download) ~= "string" then
     return nil, "theme download could not be resolved"
   end
-  local dl, derr = h.get(data.download, { timeout = 120 })
+  if not data.download:match("^https://") then
+    return nil, "theme download URL must use https://"
+  end
+  local dl, derr = h.get(data.download, { timeout = 120, https_only = true, max_bytes = 96 * 1024 * 1024 })
   if not dl or tonumber(dl.status) ~= 200 then return nil, derr or "theme download failed" end
   fs.create_directories(ROOT)
   local zip = unique_temp(ROOT) .. ".zip"
@@ -461,7 +523,10 @@ function themes.update(native, deps)
   if tonumber(r.status) ~= 200 or type(data) ~= "table" or type(data.download) ~= "string" then
     return nil, "theme update could not be resolved"
   end
-  local dl, derr = h.get(data.download, {timeout=120})
+  if not data.download:match("^https://") then
+    return nil, "theme download URL must use https://"
+  end
+  local dl, derr = h.get(data.download, {timeout=120, https_only=true, max_bytes=96 * 1024 * 1024})
   if not dl or tonumber(dl.status) ~= 200 then return nil, derr or "theme update download failed" end
   fs.create_directories(ROOT)
   local zip = unique_temp(ROOT) .. ".zip"
@@ -476,10 +541,13 @@ end
 function themes.remove(native)
   if safe_name(native) ~= native then return nil, "invalid theme name" end
   local cfg = themes.load_config()
-  if cfg.active == native then cfg.active = nil end
+  local was_active = cfg.active == native
+  if was_active then cfg.active = nil end
   cfg.origins[native] = nil; cfg.preferences[native] = nil
   themes.save_config(cfg)
-  return fs.remove_all(ROOT .. "/" .. native)
+  local ok, err = fs.remove_all(ROOT .. "/" .. native)
+  if ok and was_active and apply_callback then pcall(apply_callback, cfg) end
+  return ok, err
 end
 
 function themes.register(registry)
@@ -526,6 +594,9 @@ function themes.register(registry)
     if r.active ~= nil then
       if r.active == false or r.active == "" then cfg.active = nil
       elseif type(r.active) == "string" then cfg.active = safe_name(r.active) end
+    end
+    if r.enabled ~= nil or r.active ~= nil then
+      cfg.force_default_theme = false
     end
     if type(r.preferences) == "table" and cfg.active then cfg.preferences[cfg.active] = r.preferences end
     local ok, err = themes.save_config(cfg)

@@ -485,7 +485,7 @@ loop.run({
   end,
   on_ui_ready = function()
     if not consume_default_override then return end
-    local ok, err = themes.consume_default_override(initial_theme_config)
+    local ok, err = themes.consume_default_override()
     if ok then
       consume_default_override = false
     else
