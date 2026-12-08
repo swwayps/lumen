@@ -419,10 +419,6 @@ local function build_channels(theme_config, clean_previous)
           auto_fix_launch_guard_js,
         } } },
   }
-  if clean_previous then
-    out[#out+1] = { all=true, compose=true,
-      assets={ polyfill=nil, css={}, js={THEME_CLEANUP_JS} } }
-  end
   local native_preload = os.getenv("LUMEN_THEME_PRELOAD_ACTIVE") == "1"
   local runtime = themeengine.build(configured, nil, { native_preload = native_preload })
   local preloaded = false
@@ -450,11 +446,25 @@ local function build_channels(theme_config, clean_previous)
       runtime = themeengine.build(configured, nil, { native_preload = false })
     end
   end
+  -- Only inject the unconditional theme cleanup script when disabling themes
+  -- or switching back to Default Steam. When switching between two custom
+  -- themes, running THEME_CLEANUP_JS before runtime.assets.js[1] strips the
+  -- new theme's already-applied synchronous popup_hook <style> nodes and
+  -- forces an async <link> reload (visible flash to default Steam / half-applied
+  -- state). The new theme's own bootstrap performs an atomic swap instead.
+  if clean_previous and not runtime then
+    out[#out+1] = { all=true, compose=true,
+      assets={ polyfill=nil, css={}, js={THEME_CLEANUP_JS} } }
+  end
   if runtime then
     -- On a normal native Steam install the file preloader has already armed
     -- PopupManager before library.js.  Keep the CDP path only as a read-only or
     -- unknown-layout fallback; evaluating the multi-megabyte popup hook twice
     -- stalls Steam's UI and was the remaining source of visible blinking.
+    if preloaded and runtime.assets then
+      runtime.assets.shared_reload_guard_js = nil
+      runtime.assets.shared_reload_theme_js = nil
+    end
     if not preloaded then
       out[#out+1] = { titles={ ["SharedJSContext"]=true }, compose=true, early=true,
         assets={polyfill=nil,css={},js={runtime.popup_guard_hook},

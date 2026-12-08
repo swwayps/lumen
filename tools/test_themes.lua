@@ -465,4 +465,61 @@ do
   os.remove(ov_path)
 end
 
+-- Regression: consecutive A -> B -> C theme switches must swap stylesheets
+-- atomically (stage new nodes before removing stale ones, wait for pending
+-- <link> loads before dismissing the transition overlay, cancel superseded
+-- in-flight swaps via __lumenThemeSwapGen, distinguish same-theme preference
+-- rebuilds via build hash, and chain g_PopupManager accessors in the guard).
+do
+  local root = "/tmp/lumen-theme-atomic-swap-" .. tostring(os.time())
+  local dir_a = root .. "/ThemeA"
+  fs.create_directories(dir_a)
+  local mf = assert(io.open(dir_a .. "/skin.json", "w"))
+  mf:write(json.encode({
+    name="Theme A", author="A", description="D",
+    Patches={{ MatchRegexString="^Steam$", TargetCss="main.css" }},
+    RootColors="colors.css",
+    ["Steam-WebKit"]="webkit.css",
+  }))
+  mf:close()
+  local f1 = assert(io.open(dir_a .. "/main.css", "w")); f1:write("body{background:#111}"); f1:close()
+  local f2 = assert(io.open(dir_a .. "/colors.css", "w")); f2:write(":root{--bg:#111;}"); f2:close()
+  local f3 = assert(io.open(dir_a .. "/webkit.css", "w")); f3:write("body{color:#eee}"); f3:close()
+
+  local rt1 = assert(engine.build({
+    enabled=true, allow_javascript=true, active="ThemeA",
+    preferences={ ThemeA={ __rootcolors={ bg="#111111" } } },
+    origins={ ThemeA={ commit="same-commit" } },
+  }, root))
+  local rt2 = assert(engine.build({
+    enabled=true, allow_javascript=true, active="ThemeA",
+    preferences={ ThemeA={ __rootcolors={ bg="#222222" } } },
+    origins={ ThemeA={ commit="same-commit" } },
+  }, root))
+
+  local js1 = rt1.assets.js[1]
+  local build1 = js1:match('"build":"(%x+)"')
+  local build2 = rt2.assets.js[1]:match('"build":"(%x+)"')
+  assert(build1 and build2 and build1 ~= build2,
+    "build hash changes when theme preferences change even with the same commit revision")
+  assert(js1:find("__lumenThemeSwapGen", 1, true)
+      and js1:find("pendingLinks", 1, true)
+      and js1:find("commitSwap", 1, true),
+    "runtime bootstrap stages new stylesheets and cancels superseded swaps")
+  local append_pos = assert(js1:find("(document.head||document.documentElement).appendChild(s)", 1, true))
+  local remove_pos = assert(js1:find("staleNodes.forEach(function(n){if(n&&n.parentNode)n.remove();})", 1, true))
+  assert(remove_pos < append_pos and js1:find("if(pendingLinks.length===0)", 1, true),
+    "stale nodes are removed only inside commitSwap after staging new links")
+  assert(rt1.popup_hook:find("__lumenStaleThemeNodes", 1, true)
+      and rt1.popup_hook:find("lumenThemeBuild", 1, true),
+    "popup hook tracks build hash and defers stale node removal while links load")
+  assert(rt1.assets.webkit_early_js:find("staleNodes.forEach", 1, true)
+      and rt1.assets.webkit_early_js:find("lumenThemeBuild", 1, true),
+    "webkit early bootstrap removes stale nodes only after appending new styles")
+  assert(rt1.popup_guard_hook:find("origGet", 1, true)
+      and rt1.popup_guard_hook:find("origSet", 1, true),
+    "popup prepaint guard chains existing g_PopupManager accessors instead of clobbering popup_hook")
+  fs.remove_all(root)
+end
+
 print("test_themes: ok")

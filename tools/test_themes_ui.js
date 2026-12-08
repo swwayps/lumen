@@ -165,6 +165,9 @@ function findByClass(root, name) {
 
   const body = new El("div");
   context.renderThemes(body);
+  if (!findByClass(body, "lumen-loading-state") || !findByClass(body, "lumen-spin")) {
+    throw new Error("FAIL: uncached Themes tab must render animated loading state before RPC resolves");
+  }
   await new Promise((resolve) => setImmediate(resolve));
 
   const browse = findByText(body, "Browse themes folder");

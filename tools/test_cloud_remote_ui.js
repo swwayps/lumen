@@ -118,6 +118,10 @@ if (!cloud.includes("if (!cloudAppsResolved(currentAccount, remoteSets))")) {
   console.error("FAIL: cloud games draw does not retain loading until remote state is complete");
   process.exit(1);
 }
+if (!cloud.includes("cloudLoadingEl(")) {
+  console.error("FAIL: cloud tab does not render animated loading indicator while uncached");
+  process.exit(1);
+}
 if (cloud.includes("cloudReadRemoteCache") || cloud.includes("cloudWriteRemoteCache")) {
   console.error("FAIL: stale remote presence cache still influences cloud status");
   process.exit(1);

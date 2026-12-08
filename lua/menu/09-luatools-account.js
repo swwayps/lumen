@@ -42,6 +42,7 @@
       fixesTab: "Fixes", accountTitle: "Conta lua.tools", signIn: "Entrar no lua.tools",
       unlock: "Desbloqueie Fixes e Luie", connected: "Conectado",
       checking: "Verificando sua conta\u2026",
+      loading: "Carregando\u2026",
       accountIntro: "Escolha como conectar sua conta. As duas opções criam a mesma sessão segura do lua.tools.",
       discordTitle: "Continuar com Discord", discordBody: "Abra a autorização oficial dentro do navegador do Steam.",
       discordButton: "Entrar com Discord", codeTitle: "Usar código do Discord",
@@ -63,6 +64,7 @@
       fixesTab: "Fixes", accountTitle: "lua.tools account", signIn: "Sign in to lua.tools",
       unlock: "Unlock Fixes and Luie", connected: "Connected",
       checking: "Checking your account\u2026",
+      loading: "Loading\u2026",
       accountIntro: "Choose how to connect your account. Both options create the same secure lua.tools session.",
       discordTitle: "Continue with Discord", discordBody: "Open the official authorization inside Steam's browser.",
       discordButton: "Sign in with Discord", codeTitle: "Use a Discord code",
@@ -403,9 +405,22 @@
     }
   }
 
+  function luaToolsLoadingEl(label) {
+    if (typeof lumenLoadingState === "function") return lumenLoadingState(label);
+    var box = document.createElement("div");
+    box.className = "lumen-loading-state";
+    var spin = document.createElement("span");
+    spin.className = "lumen-spin";
+    var text = document.createElement("span");
+    text.textContent = label || "Loading\u2026";
+    box.appendChild(spin); box.appendChild(text);
+    return box;
+  }
+
   function renderLuaToolsFixGame(panel, summary, onBack) {
     var S = luaToolsStrings(), appid = Number(summary.appid);
-    panel.textContent = "Loading…";
+    panel.textContent = "";
+    panel.appendChild(luaToolsLoadingEl(S.loading));
     Promise.all([
       call("GetLuaToolsFixesForGame", { appid: appid }).then(luaToolsParse),
       call("LumenFixesContext", { appid: appid }).then(luaToolsParse),
@@ -542,6 +557,7 @@
   // renders it instantly instead of re-loading every time. invalidateFixes()
   // (auth change) clears it so a login/logout refetches.
   var _luaToolsFixesPayloadCache = null;
+  var _luaToolsAuthStatusCache = null;
   function invalidateLuaToolsFixesCache() { _luaToolsFixesPayloadCache = null; }
 
   function renderLuaToolsFixes(panel, cachedState) {
@@ -551,7 +567,10 @@
     if (!(cachedState && cachedState.payload) && _luaToolsFixesPayloadCache) {
       cachedState = { payload: _luaToolsFixesPayloadCache };
     }
-    if (!(cachedState && cachedState.payload)) panel.textContent = "Loading…";
+    if (!(cachedState && cachedState.payload)) {
+      panel.textContent = "";
+      panel.appendChild(luaToolsLoadingEl(S.loading));
+    }
     return luaToolsLoadFixesCatalogue(cachedState, function () {
       return call("GetLuaToolsFixesCatalogue", {}).then(luaToolsParse);
     }).then(function (viewState) {
@@ -680,18 +699,32 @@
   function renderLuaToolsAccount(panel, hooks) {
     hooks = hooks || {};
     var S = luaToolsStrings();
-    panel.textContent = "Loading…";
+    var renderedKey = null;
 
     function notify(status) {
       if (typeof hooks.onStatus === "function") hooks.onStatus(status);
     }
-    function refresh() {
+    function applyStatus(status) {
+      var key = JSON.stringify({
+        configured: !!status.configured,
+        displayName: status.account && status.account.displayName || "",
+        avatarUrl: status.account && status.account.avatarUrl || "",
+      });
+      notify(status);
+      if (renderedKey === key) return;
+      renderedKey = key;
+      panel.textContent = "";
+      if (status.configured) renderConnected(status); else renderSignedOut();
+    }
+    function refresh(opts) {
+      var background = !!(opts && opts.background);
       return call("GetLuaToolsAuthStatus", {}).then(luaToolsParse).then(function (status) {
         if (!(status && status.success)) throw new Error((status && status.error) || "status unavailable");
-        notify(status); panel.textContent = "";
-        if (status.configured) renderConnected(status); else renderSignedOut();
+        _luaToolsAuthStatusCache = status;
+        applyStatus(status);
         return status;
       }).catch(function (error) {
+        if (background && renderedKey !== null) return;
         panel.textContent = "";
         var node = document.createElement("div"); node.className = "lumen-err";
         node.textContent = "Could not load lua.tools account: " + (error && error.message ? error.message : error);
@@ -699,6 +732,8 @@
       });
     }
     function authChanged() {
+      _luaToolsAuthStatusCache = null;
+      renderedKey = null;
       if (typeof hooks.onAuthChanged === "function") hooks.onAuthChanged();
       return refresh();
     }
@@ -868,5 +903,11 @@
       panel.appendChild(view.node);
     }
 
+    if (_luaToolsAuthStatusCache) {
+      applyStatus(_luaToolsAuthStatusCache);
+      return refresh({ background: true });
+    }
+    panel.textContent = "";
+    panel.appendChild(luaToolsLoadingEl(S.checking));
     return refresh();
   }

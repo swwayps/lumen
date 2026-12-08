@@ -233,9 +233,79 @@
     window.__lumenFixesFallbackReceiptKind = fixesFallbackReceiptKind;
   } catch (e) {}
 
-  // ── styles (Lumen tokens: #23262d surface, #1a9fff accent, Motiva Sans) ─────
+  // ── adaptive theme sync ─────────────────────────────────────────────────────
+  // Reuse the general WCAG adaptive palette from 03-styles.js (--lumen-theme-*)
+  // so Fixes Menu inherits the active Steam theme even if Lumen Settings was
+  // never opened, and refreshes automatically whenever the theme changes.
+  var _fxLastThemeSig = null;
+  var _fxThemeObserver = null;
+
+  function fxThemeSignature() {
+    var applied = (typeof window !== "undefined" && window.__lumenThemeApplied) || "";
+    var seed = (typeof window !== "undefined" && window.__lumenThemePaletteSeed) || null;
+    var rev = (seed && seed.revision) || "";
+    var colors = (seed && Array.isArray(seed.colors)) ? JSON.stringify(seed.colors) : "";
+    return applied + ":" + rev + ":" + colors;
+  }
+
+  function syncFixesThemePalette(force) {
+    var sig = fxThemeSignature();
+    if (!force && sig === _fxLastThemeSig) return false;
+    _fxLastThemeSig = sig;
+    if (typeof applyAdaptivePalette === "function") {
+      applyAdaptivePalette(!!force);
+      return true;
+    }
+    return false;
+  }
+
+  function isThemeAssetNode(node) {
+    if (!node || node.nodeType !== 1) return false;
+    var id = node.id || "";
+    if (id.indexOf("lumen-theme-") === 0
+        && id !== "lumen-theme-prepaint"
+        && id !== "lumen-theme-transition"
+        && id !== "lumen-theme-transition-style") return true;
+    if (node.dataset && node.dataset.lumenThemeAsset) return true;
+    if (typeof node.getAttribute === "function" && node.getAttribute("data-lumen-theme-asset")) return true;
+    return false;
+  }
+
+  function startFixesThemeWatcher() {
+    if (_fxThemeObserver || typeof MutationObserver !== "function") return;
+    var target = (typeof document !== "undefined") && (document.head || document.documentElement);
+    if (!target) return;
+    try {
+      _fxThemeObserver = new MutationObserver(function (records) {
+        var assetChanged = false;
+        for (var i = 0; i < records.length && !assetChanged; i++) {
+          var rec = records[i];
+          var added = rec.addedNodes || [];
+          var removed = rec.removedNodes || [];
+          for (var j = 0; j < added.length; j++) {
+            if (isThemeAssetNode(added[j])) { assetChanged = true; break; }
+          }
+          for (var k = 0; !assetChanged && k < removed.length; k++) {
+            if (isThemeAssetNode(removed[k])) { assetChanged = true; break; }
+          }
+        }
+        if (assetChanged) syncFixesThemePalette(true);
+      });
+      _fxThemeObserver.observe(target, { childList: true });
+    } catch (e) {
+      _fxThemeObserver = null;
+    }
+  }
+
+  try {
+    window.__lumenFixesSyncTheme = syncFixesThemePalette;
+  } catch (e) {}
+
+  // ── styles (adaptive --lumen-theme-* tokens with Steam dark fallbacks) ─────
   function injectFixesStyles() {
     injectStyles(); // Lumen settings stylesheet (modal/spinner/etc.)
+    syncFixesThemePalette(false);
+    startFixesThemeWatcher();
     if (document.getElementById(FX_STYLE_ID)) return;
     var s = document.createElement("style");
     s.id = FX_STYLE_ID;
@@ -243,46 +313,60 @@
       // entry next to the gear — mirrors the menubar moon button's restraint
       "#" + FX_BTN_ID + "{display:inline-flex;align-items:center;gap:6px;cursor:pointer;",
       "position:relative;z-index:2;font:13px 'Motiva Sans',Arial,Helvetica,sans-serif;",
-      "color:#dcdedf;padding:6px 10px;border-radius:3px;opacity:.9;white-space:nowrap;",
+      "color:var(--lumen-theme-text,#dcdedf);padding:6px 10px;border-radius:3px;opacity:.92;white-space:nowrap;",
       "-webkit-app-region:no-drag;user-select:none;transition:.12s;}",
-      "#" + FX_BTN_ID + ":hover{opacity:1;color:#fff;background:rgba(255,255,255,.08);}",
+      "#" + FX_BTN_ID + ":hover,#" + FX_BTN_ID + ".active-focus{opacity:1;color:var(--lumen-theme-text,#fff);",
+      "background:var(--lumen-theme-raised,rgba(255,255,255,.08));}",
       "#" + FX_BTN_ID + " .ic{display:inline-flex;width:13px;height:13px;}",
       // overlay + window
       "#" + FX_OVERLAY_ID + "{position:fixed;inset:0;z-index:99998;display:flex;",
       "align-items:center;justify-content:center;background:rgba(0,0,0,.55);",
       "font-family:'Motiva Sans',Arial,Helvetica,sans-serif;}",
-      ".lumen-fx-win{display:flex;flex-direction:column;width:580px;max-width:94vw;max-height:90vh;",
-      "background:#23262d;border:1px solid rgba(0,0,0,.5);border-radius:4px;overflow:hidden;",
+      ".lumen-fx-win{position:relative;display:flex;flex-direction:column;width:580px;max-width:94vw;max-height:90vh;",
+      "background:var(--lumen-theme-panel,#23262d);color:var(--lumen-theme-text,#dcdedf);",
+      "border:1px solid var(--lumen-theme-border,rgba(0,0,0,.5));border-radius:4px;overflow:hidden;",
       "box-shadow:0 14px 44px rgba(0,0,0,.55);}",
       // banner (game library_hero) with a fade into the surface
-      ".lumen-fx-banner{position:relative;flex:0 0 auto;height:126px;background:#1a1d23;",
+      ".lumen-fx-banner{position:relative;flex:0 0 auto;height:126px;background:var(--lumen-theme-side,#1a1d23);",
+      "border-bottom:1px solid var(--lumen-theme-border,rgba(255,255,255,.06));",
       "background-size:cover;background-position:center 28%;}",
       ".lumen-fx-banner:after{content:'';position:absolute;inset:0;background:",
-      "linear-gradient(180deg,rgba(20,22,27,.35) 0%,rgba(31,34,40,.25) 45%,#23262d 100%);}",
+      "linear-gradient(180deg,transparent 0%,var(--lumen-theme-panel,#23262d) 100%);}",
+      ".lumen-fx-banner.has-hero{border-bottom:0;}",
+      ".lumen-fx-banner.has-hero:after{background:",
+      "linear-gradient(180deg,rgba(14,17,22,.62) 0%,rgba(14,17,22,.38) 45%,rgba(14,17,22,.82) 90%,var(--lumen-theme-panel,#23262d) 100%);}",
       ".lumen-fx-bar{position:absolute;top:0;left:0;right:0;z-index:2;display:flex;align-items:center;",
       "justify-content:space-between;padding:13px 16px;}",
       ".lumen-fx-ttl{font-size:13px;font-weight:700;letter-spacing:.4px;text-transform:uppercase;",
-      "color:#cdd3da;text-shadow:0 1px 4px rgba(0,0,0,.8);}",
-      ".lumen-fx-x{cursor:pointer;color:#fff;font-size:16px;line-height:1;opacity:.8;",
-      "text-shadow:0 1px 4px rgba(0,0,0,.8);transition:.12s;}",
+      "color:var(--lumen-theme-muted,#cdd3da);}",
+      ".lumen-fx-x{cursor:pointer;color:var(--lumen-theme-text,#fff);font-size:16px;line-height:1;opacity:.82;",
+      "transition:.12s;}",
       ".lumen-fx-x:hover,.lumen-fx-x.active-focus{opacity:1;}",
       ".lumen-fx-gname{position:absolute;left:16px;right:16px;bottom:12px;z-index:2;font-size:23px;",
-      "font-weight:800;color:#fff;text-shadow:0 2px 8px rgba(0,0,0,.85);white-space:nowrap;",
+      "font-weight:800;color:var(--lumen-theme-text,#fff);white-space:nowrap;",
       "overflow:hidden;text-overflow:ellipsis;}",
-      // body + grid of tiles
-      ".lumen-fx-body{flex:1 1 auto;overflow-y:auto;overscroll-behavior:contain;padding:16px 16px 18px;}",
+      ".lumen-fx-banner.has-hero .lumen-fx-ttl{color:#e6ebf0;text-shadow:0 1px 4px rgba(0,0,0,.85);}",
+      ".lumen-fx-banner.has-hero .lumen-fx-x{color:#fff;text-shadow:0 1px 4px rgba(0,0,0,.85);}",
+      ".lumen-fx-banner.has-hero .lumen-fx-gname{color:#fff;text-shadow:0 2px 8px rgba(0,0,0,.9);}",
+      // body + scrollbars + grid of tiles
+      ".lumen-fx-body{flex:1 1 auto;overflow-y:auto;overscroll-behavior:contain;padding:16px 16px 18px;",
+      "scrollbar-width:thin;scrollbar-color:var(--lumen-theme-border,rgba(255,255,255,.22)) transparent;}",
+      ".lumen-fx-body::-webkit-scrollbar{width:8px;}",
+      ".lumen-fx-body::-webkit-scrollbar-track{background:transparent;}",
+      ".lumen-fx-body::-webkit-scrollbar-thumb{background:var(--lumen-theme-border,rgba(255,255,255,.22));border-radius:4px;}",
       // A view swapped in over the grid centres itself in the SAME box the grid
       // occupied (see fxKeepBodyHeight), so the panel never resizes or jumps.
       ".lumen-fx-body.centred{display:flex;flex-direction:column;justify-content:center;}",
-      ".lumen-fx-sub{color:#8f98a0;font-size:12px;line-height:1.4;margin:0 2px 14px;}",
+      ".lumen-fx-sub{color:var(--lumen-theme-muted,#8f98a0);font-size:12px;line-height:1.4;margin:0 2px 14px;}",
       ".lumen-fx-grid{display:grid;grid-template-columns:minmax(0,2fr) minmax(150px,1fr);",
       "grid-template-rows:repeat(3,minmax(82px,1fr));gap:10px;align-items:stretch;}",
       ".lumen-fx-tile{position:relative;display:flex;flex-direction:column;gap:8px;padding:15px 14px;",
-      "border-radius:4px;cursor:pointer;background:rgba(255,255,255,.04);",
-      "border:1px solid rgba(255,255,255,.08);transition:background .12s,border-color .12s;}",
-      ".lumen-fx-tile .ic{width:22px;height:22px;color:#9aa3ab;transition:color .12s;}",
-      ".lumen-fx-tile .tl{font-size:14px;font-weight:700;color:#fff;}",
-      ".lumen-fx-tile .ds{font-size:11.5px;line-height:1.36;color:#8f98a0;}",
+      "border-radius:4px;cursor:pointer;background:var(--lumen-theme-side,rgba(255,255,255,.04));",
+      "border:1px solid var(--lumen-theme-border,rgba(255,255,255,.08));transition:background .12s,border-color .12s;}",
+      ".lumen-fx-tile .ic{width:22px;height:22px;color:var(--lumen-theme-muted,#9aa3ab);transition:color .12s;}",
+      ".lumen-fx-tile .tl{font-size:14px;font-weight:700;color:var(--lumen-theme-text,#fff);}",
+      ".lumen-fx-tile .ds{font-size:11.5px;line-height:1.36;color:var(--lumen-theme-muted,#8f98a0);}",
+      ".lumen-fx-tile .ds.warn{color:var(--lumen-theme-warn,#e0b341);}",
       ".lumen-fx-tile.featured{grid-column:1;grid-row:1/4;min-height:266px;padding:22px 20px;justify-content:flex-start;}",
       ".lumen-fx-tile.featured .ic{width:44px;height:44px;margin-bottom:4px;}",
       ".lumen-lt-logo-mono,.lumen-lt-logo-brand{transition:opacity .16s ease-out;}",
@@ -296,94 +380,101 @@
       // Gamepad focus mirrors hover exactly: the pointer and the D-pad should
       // describe the same state, including the danger tile's red icon and the
       // featured tile's logo cross-fade.
-      ".lumen-fx-tile:hover,.lumen-fx-tile.active-focus{background:rgba(255,255,255,.07);border-color:#1a9fff;}",
-      ".lumen-fx-tile:hover .ic,.lumen-fx-tile.active-focus .ic{color:#fff;}",
+      ".lumen-fx-tile:hover,.lumen-fx-tile.active-focus{background:var(--lumen-theme-raised,rgba(255,255,255,.07));border-color:var(--lumen-theme-accent,#1a9fff);}",
+      ".lumen-fx-tile:hover .ic,.lumen-fx-tile.active-focus .ic{color:var(--lumen-theme-text,#fff);}",
       ".lumen-fx-tile.featured:not(.off):hover .lumen-lt-logo-mono,",
       ".lumen-fx-tile.featured:not(.off).active-focus .lumen-lt-logo-mono{opacity:0;}",
       ".lumen-fx-tile.featured:not(.off):hover .lumen-lt-logo-brand,",
       ".lumen-fx-tile.featured:not(.off).active-focus .lumen-lt-logo-brand{opacity:1;}",
-      ".lumen-fx-tile.danger:hover,.lumen-fx-tile.danger.active-focus{border-color:#ec5c5c;}",
-      ".lumen-fx-tile.danger:hover .ic,.lumen-fx-tile.danger.active-focus .ic{color:#ec5c5c;}",
+      ".lumen-fx-tile.danger:hover,.lumen-fx-tile.danger.active-focus{border-color:var(--lumen-theme-danger,#ec5c5c);}",
+      ".lumen-fx-tile.danger:hover .ic,.lumen-fx-tile.danger.active-focus .ic{color:var(--lumen-theme-danger,#ec5c5c);}",
       ".lumen-fx-tile.off{opacity:.42;cursor:default;}",
-      ".lumen-fx-tile.off:hover,.lumen-fx-tile.off.active-focus{background:rgba(255,255,255,.04);border-color:rgba(255,255,255,.08);}",
-      ".lumen-fx-tile.off:hover .ic,.lumen-fx-tile.off.active-focus .ic{color:#9aa3ab;}",
+      ".lumen-fx-tile.off:hover,.lumen-fx-tile.off.active-focus{background:var(--lumen-theme-side,rgba(255,255,255,.04));border-color:var(--lumen-theme-border,rgba(255,255,255,.08));}",
+      ".lumen-fx-tile.off:hover .ic,.lumen-fx-tile.off.active-focus .ic{color:var(--lumen-theme-muted,#9aa3ab);}",
       // "needs auth" is carried by the badge alone: the tile keeps its own icon
-      // and the normal blue hover, so nothing about it looks broken or disabled.
-      ".lumen-fx-tile.auth .lumen-fx-badge{color:#f3ca62;background:rgba(224,179,65,.13);}",
-      ".lumen-fx-tile.applied{border-color:rgba(121,199,84,.42);}",
-      ".lumen-fx-tile.applied .lumen-fx-badge{color:#9bdc7c;background:rgba(92,156,62,.18);}",
+      // and the normal accent hover, so nothing about it looks broken or disabled.
+      ".lumen-fx-tile.auth .lumen-fx-badge{color:var(--lumen-theme-warn,#f3ca62);background:rgba(224,179,65,.13);background:color-mix(in srgb,var(--lumen-theme-warn,#e0b341) 15%,transparent);}",
+      ".lumen-fx-tile.applied{border-color:rgba(121,199,84,.42);border-color:color-mix(in srgb,var(--lumen-theme-success,#79c754) 55%,transparent);}",
+      ".lumen-fx-tile.applied .lumen-fx-badge{color:var(--lumen-theme-success,#9bdc7c);background:rgba(92,156,62,.18);background:color-mix(in srgb,var(--lumen-theme-success,#79c754) 16%,transparent);}",
       ".lumen-fx-badge .bic{width:9px;height:9px;flex:0 0 auto;}",
       ".lumen-fx-badge{position:absolute;top:11px;right:11px;display:inline-flex;align-items:center;",
       "gap:4px;font-size:9px;font-weight:700;",
-      "text-transform:uppercase;letter-spacing:.5px;color:#8f98a0;background:rgba(255,255,255,.07);",
+      "text-transform:uppercase;letter-spacing:.5px;color:var(--lumen-theme-muted,#8f98a0);",
+      "background:var(--lumen-theme-raised,rgba(255,255,255,.07));",
       "padding:2px 7px;border-radius:9px;}",
       ".lumen-fx-category-row{position:absolute;top:13px;right:13px;display:flex;justify-content:flex-end;margin:0;}",
-      ".lumen-fx-category-badge{display:inline-flex;align-items:center;gap:6px;border:1px solid #46515e;",
-      "border-radius:999px;background:#2b3038;color:#cdd3da;padding:5px 10px;font:700 10px 'Motiva Sans',Arial;",
+      ".lumen-fx-category-badge{display:inline-flex;align-items:center;gap:6px;border:1px solid var(--lumen-theme-border,#46515e);",
+      "border-radius:999px;background:var(--lumen-theme-raised,#2b3038);color:var(--lumen-theme-text,#cdd3da);padding:5px 10px;font:700 10px 'Motiva Sans',Arial;",
       "letter-spacing:.35px;text-transform:uppercase;cursor:default;}",
       "button.lumen-fx-category-badge{cursor:pointer;}",
-      "button.lumen-fx-category-badge:hover,button.lumen-fx-category-badge.active-focus{border-color:#1a9fff;color:#fff;}",
+      "button.lumen-fx-category-badge:hover,button.lumen-fx-category-badge.active-focus{border-color:var(--lumen-theme-accent,#1a9fff);color:var(--lumen-theme-text,#fff);}",
       ".lumen-fx-category-menu{position:absolute;right:0;top:calc(100% + 6px);z-index:8;min-width:150px;padding:5px;",
-      "border:1px solid #46515e;border-radius:5px;background:#20242b;box-shadow:0 10px 24px rgba(0,0,0,.42);}",
+      "border:1px solid var(--lumen-theme-border,#46515e);border-radius:5px;background:var(--lumen-theme-panel,#20242b);box-shadow:0 10px 24px rgba(0,0,0,.42);}",
       ".lumen-fx-category-menu button{display:block;width:100%;border:0;border-radius:3px;background:transparent;",
-      "color:#b8bcbf;padding:7px 9px;text-align:left;font:600 11px 'Motiva Sans',Arial;cursor:pointer;}",
+      "color:var(--lumen-theme-muted,#b8bcbf);padding:7px 9px;text-align:left;font:600 11px 'Motiva Sans',Arial;cursor:pointer;}",
       ".lumen-fx-category-menu button:hover,.lumen-fx-category-menu button.active,",
-      ".lumen-fx-category-menu button.active-focus{background:#303844;color:#fff;}",
+      ".lumen-fx-category-menu button.active-focus{background:var(--lumen-theme-raised,#303844);color:var(--lumen-theme-text,#fff);}",
       ".lumen-fx-tile.featured>.lumen-fx-badge{top:auto;right:14px;bottom:13px;}",
       "@media(max-width:620px){.lumen-fx-grid{grid-template-columns:minmax(0,1.6fr) minmax(130px,1fr)}.lumen-fx-tile.featured .ds{max-width:100%;}}",
       ".lumen-fx-note{margin-top:14px;display:flex;gap:8px;align-items:flex-start;font-size:12px;",
-      "line-height:1.45;color:#e0b341;}",
+      "line-height:1.45;color:var(--lumen-theme-warn,#e0b341);}",
       // centred loading / status / progress
       ".lumen-fx-center{display:flex;flex-direction:column;align-items:center;gap:14px;",
-      "padding:30px 0;color:#b8bcbf;font-size:14px;}",
+      "padding:30px 0;color:var(--lumen-theme-muted,#b8bcbf);font-size:14px;}",
+      ".lumen-fx-busy{position:absolute;inset:0;display:flex;flex-direction:column;align-items:center;",
+      "justify-content:center;gap:14px;background:rgba(35,38,45,.9);",
+      "background:color-mix(in srgb,var(--lumen-theme-panel,#23262d) 92%,transparent);",
+      "z-index:5;color:var(--lumen-theme-text,#dcdedf);font-size:14px;text-align:center;padding:24px;}",
       ".lumen-fx-status{padding:18px 2px 6px;}",
-      ".lumen-fx-msg{font-size:14px;color:#dcdedf;line-height:1.5;margin-bottom:14px;}",
-      ".lumen-fx-pbar{height:6px;border-radius:3px;background:#1a1d23;border:1px solid #3d4450;overflow:hidden;}",
-      ".lumen-fx-pbar > i{display:block;height:100%;width:100%;background:#1a9fff;transform:scaleX(0);",
+      ".lumen-fx-msg{font-size:14px;color:var(--lumen-theme-text,#dcdedf);line-height:1.5;margin-bottom:14px;}",
+      ".lumen-fx-pbar{height:6px;border-radius:3px;background:var(--lumen-theme-bg,#1a1d23);border:1px solid var(--lumen-theme-border,#3d4450);overflow:hidden;}",
+      ".lumen-fx-pbar > i{display:block;height:100%;width:100%;background:var(--lumen-theme-accent,#1a9fff);transform:scaleX(0);",
       "transform-origin:left center;transition:transform .25s cubic-bezier(.22,1,.36,1);}",
       ".lumen-fx-spin{display:inline-block;width:26px;height:26px;box-sizing:border-box;",
-      "border:3px solid rgba(255,255,255,.16);border-top-color:#1a9fff;border-radius:50%;",
+      "border:3px solid var(--lumen-theme-border,rgba(255,255,255,.16));border-top-color:var(--lumen-theme-accent,#1a9fff);border-radius:50%;",
       "animation:lumen-rot .7s linear infinite;}",
       ".lumen-fx-foot{flex:0 0 auto;display:flex;justify-content:flex-end;gap:9px;padding:13px 16px;",
-      "border-top:1px solid rgba(255,255,255,.06);}",
-      ".lumen-fx-btn{cursor:pointer;font:600 13px 'Motiva Sans',Arial;color:#fff;background:#1a9fff;",
-      "border:1px solid #1a9fff;border-radius:3px;padding:8px 18px;text-decoration:none;transition:.12s;}",
-      ".lumen-fx-btn:hover,.lumen-fx-btn.active-focus{background:#3cb0ff;border-color:#3cb0ff;}",
-      ".lumen-fx-btn.secondary{background:transparent;border-color:#3d4450;color:#b8bcbf;}",
-      ".lumen-fx-btn.secondary:hover,.lumen-fx-btn.secondary.active-focus{background:rgba(255,255,255,.06);border-color:#4a5663;color:#dcdedf;}",
+      "border-top:1px solid var(--lumen-theme-border,rgba(255,255,255,.06));}",
+      ".lumen-fx-btn{cursor:pointer;font:600 13px 'Motiva Sans',Arial;color:var(--lumen-theme-accent-text,#fff);background:var(--lumen-theme-accent,#1a9fff);",
+      "border:1px solid var(--lumen-theme-accent,#1a9fff);border-radius:3px;padding:8px 18px;text-decoration:none;transition:.12s;}",
+      ".lumen-fx-btn:hover,.lumen-fx-btn.active-focus{filter:brightness(1.1);}",
+      ".lumen-fx-btn.secondary{background:transparent;border-color:var(--lumen-theme-border,#3d4450);color:var(--lumen-theme-muted,#b8bcbf);}",
+      ".lumen-fx-btn.secondary:hover,.lumen-fx-btn.secondary.active-focus{background:var(--lumen-theme-raised,rgba(255,255,255,.06));border-color:var(--lumen-theme-accent,#4a5663);color:var(--lumen-theme-text,#dcdedf);filter:none;}",
       ".lumen-fx-lo{display:flex;gap:8px;margin-top:8px;}",
-      ".lumen-fx-lo input{flex:1;min-width:0;background:#1a1d23;color:#dcdedf;font:12px monospace;",
-      "border:1px solid #3d4450;border-radius:3px;padding:8px 10px;}",
+      ".lumen-fx-lo input{flex:1;min-width:0;background:var(--lumen-theme-bg,#1a1d23);color:var(--lumen-theme-text,#dcdedf);font:12px monospace;",
+      "border:1px solid var(--lumen-theme-border,#3d4450);border-radius:3px;padding:8px 10px;}",
+      ".lumen-fx-lo input:focus{outline:none;border-color:var(--lumen-theme-accent,#1a9fff);}",
       ".lumen-mbtn:disabled{opacity:.5;cursor:wait;}",
       // in-panel sign-in view: the Fixes Menu body turns into this, so the user
       // never leaves the panel they started from.
       ".lumen-fx-auth{display:flex;flex-direction:column;align-items:center;text-align:center;",
       "padding:4px 26px;}",
       ".lumen-fx-auth-ic{width:46px;height:46px;border-radius:50%;display:flex;align-items:center;",
-      "justify-content:center;background:rgba(224,179,65,.12);border:1px solid rgba(224,179,65,.34);",
-      "color:#e0b341;margin-bottom:14px;}",
+      "justify-content:center;background:rgba(224,179,65,.12);background:color-mix(in srgb,var(--lumen-theme-warn,#e0b341) 14%,transparent);",
+      "border:1px solid rgba(224,179,65,.34);border-color:color-mix(in srgb,var(--lumen-theme-warn,#e0b341) 42%,transparent);",
+      "color:var(--lumen-theme-warn,#e0b341);margin-bottom:14px;}",
       ".lumen-fx-auth-ic svg{width:21px;height:21px;}",
-      ".lumen-fx-auth-ic.busy{background:rgba(102,192,244,.1);border-color:rgba(102,192,244,.3);color:#66c0f4;}",
-      ".lumen-fx-auth-ic.done{background:rgba(121,199,84,.12);border-color:rgba(121,199,84,.34);color:#79c754;}",
-      ".lumen-fx-auth-ic.bad{background:rgba(236,92,92,.12);border-color:rgba(236,92,92,.34);color:#ec5c5c;}",
-      ".lumen-fx-auth-ttl{color:#fff;font-size:17px;font-weight:700;margin-bottom:9px;}",
-      ".lumen-fx-auth-copy{color:#b8bcbf;font-size:13px;line-height:1.55;max-width:400px;}",
+      ".lumen-fx-auth-ic.busy{background:rgba(102,192,244,.1);background:color-mix(in srgb,var(--lumen-theme-accent,#66c0f4) 14%,transparent);border-color:rgba(102,192,244,.3);border-color:color-mix(in srgb,var(--lumen-theme-accent,#66c0f4) 40%,transparent);color:var(--lumen-theme-accent,#66c0f4);}",
+      ".lumen-fx-auth-ic.done{background:rgba(121,199,84,.12);background:color-mix(in srgb,var(--lumen-theme-success,#79c754) 14%,transparent);border-color:rgba(121,199,84,.34);border-color:color-mix(in srgb,var(--lumen-theme-success,#79c754) 42%,transparent);color:var(--lumen-theme-success,#79c754);}",
+      ".lumen-fx-auth-ic.bad{background:rgba(236,92,92,.12);background:color-mix(in srgb,var(--lumen-theme-danger,#ec5c5c) 14%,transparent);border-color:rgba(236,92,92,.34);border-color:color-mix(in srgb,var(--lumen-theme-danger,#ec5c5c) 42%,transparent);color:var(--lumen-theme-danger,#ec5c5c);}",
+      ".lumen-fx-auth-ttl{color:var(--lumen-theme-text,#fff);font-size:17px;font-weight:700;margin-bottom:9px;}",
+      ".lumen-fx-auth-copy{color:var(--lumen-theme-muted,#b8bcbf);font-size:13px;line-height:1.55;max-width:400px;}",
       ".lumen-fx-auth-row{display:flex;gap:9px;justify-content:center;margin-top:20px;}",
       ".lumen-fx-auth-btn{display:inline-flex;align-items:center;gap:8px;cursor:pointer;",
-      "font:600 13px 'Motiva Sans',Arial;color:#fff;background:#5865f2;border:1px solid #5865f2;",
+      "font:600 13px 'Motiva Sans',Arial;color:var(--lumen-theme-accent-text,#fff);background:var(--lumen-theme-accent,#5865f2);border:1px solid var(--lumen-theme-accent,#5865f2);",
       "border-radius:3px;padding:9px 18px;text-decoration:none;transition:.12s;}",
       ".lumen-fx-auth-btn svg{width:15px;height:15px;}",
-      ".lumen-fx-auth-btn:hover{background:#6b76f5;border-color:#6b76f5;}",
-      ".lumen-fx-auth-btn.ghost{background:transparent;border-color:#3d4450;color:#b8bcbf;}",
-      ".lumen-fx-auth-btn.ghost:hover{background:rgba(255,255,255,.06);color:#dcdedf;}",
-      ".lumen-fx-auth-note{margin-top:18px;color:#8f98a0;font-size:11.5px;line-height:1.5;max-width:400px;}",
-      ".lumen-fx-auth-alt{margin-top:14px;padding-top:13px;border-top:1px solid rgba(255,255,255,.06);",
+      ".lumen-fx-auth-btn:hover,.lumen-fx-auth-btn.active-focus{filter:brightness(1.1);}",
+      ".lumen-fx-auth-btn.ghost{background:transparent;border-color:var(--lumen-theme-border,#3d4450);color:var(--lumen-theme-muted,#b8bcbf);}",
+      ".lumen-fx-auth-btn.ghost:hover,.lumen-fx-auth-btn.ghost.active-focus{background:var(--lumen-theme-raised,rgba(255,255,255,.06));color:var(--lumen-theme-text,#dcdedf);filter:none;}",
+      ".lumen-fx-auth-note{margin-top:18px;color:var(--lumen-theme-muted,#8f98a0);font-size:11.5px;line-height:1.5;max-width:400px;}",
+      ".lumen-fx-auth-alt{margin-top:14px;padding-top:13px;border-top:1px solid var(--lumen-theme-border,rgba(255,255,255,.06));",
       "width:100%;text-align:center;}",
-      ".lumen-fx-auth-alt button{background:none;border:0;padding:0;color:#8f98a0;font:12px inherit;",
+      ".lumen-fx-auth-alt button{background:none;border:0;padding:0;color:var(--lumen-theme-muted,#8f98a0);font:12px inherit;",
       "text-decoration:underline;cursor:pointer;}",
-      ".lumen-fx-auth-alt button:hover{color:#66c0f4;}",
-      ".lumen-fx-auth-spin{width:19px;height:19px;border:2px solid rgba(102,192,244,.25);",
-      "border-top-color:#66c0f4;border-radius:50%;animation:lumen-rot .7s linear infinite;}",
+      ".lumen-fx-auth-alt button:hover{color:var(--lumen-theme-accent,#66c0f4);}",
+      ".lumen-fx-auth-spin{width:19px;height:19px;border:2px solid var(--lumen-theme-border,rgba(102,192,244,.25));",
+      "border-top-color:var(--lumen-theme-accent,#66c0f4);border-radius:50%;animation:lumen-rot .7s linear infinite;}",
     ].join("");
     (document.head || document.documentElement).appendChild(s);
   }
@@ -645,6 +736,7 @@
     // scans for the gear when it's missing (e.g. right after a game switch).
     var fxTick = function () {
       try {
+        syncFixesThemePalette(false);
         if (window.__lumenFixesMenuEnabled === false) { removeFixesButton(); return; }
         if (!document.querySelector('img[src*="library_hero"]')) { removeFixesButton(); return; }
         // Only for games added via LuaTools (present in the fetched added-set).
@@ -684,6 +776,7 @@
     // handles the responsive path.
     if (typeof setInterval === "function") setInterval(fxTick, 1000);
     if (typeof setTimeout === "function") setTimeout(fxTick, 120);
+    startFixesThemeWatcher();
   }
 
   // ── alert / confirm ──────────────────────────────────────────────────────────
@@ -692,6 +785,7 @@
   // Gamepad UI instead of being a dead end.
   function fxModalShell(titleText, message) {
     injectStyles();
+    syncFixesThemePalette(false);
     var back = document.createElement("div");
     back.className = "lumen-modal-back";
     var m = document.createElement("div");
@@ -782,6 +876,9 @@
     var S = fxStrings();
     if (!appid) { fxAlert(S.noAppId); return; }
     injectFixesStyles();
+    if (!syncFixesThemePalette(false) && typeof applyAdaptivePalette === "function") {
+      applyAdaptivePalette();
+    }
 
     var overlay = document.createElement("div");
     overlay.id = FX_OVERLAY_ID;
@@ -794,7 +891,10 @@
     var banner = document.createElement("div");
     banner.className = "lumen-fx-banner";
     var hero = fixesHeroSrc();
-    if (hero) banner.style.backgroundImage = "url('" + hero + "')";
+    if (hero) {
+      banner.classList.add("has-hero");
+      banner.style.backgroundImage = "url('" + hero + "')";
+    }
     var bar = document.createElement("div");
     bar.className = "lumen-fx-bar";
     var ttl = document.createElement("div");
@@ -859,9 +959,8 @@
     tl.className = "tl";
     tl.textContent = label;
     var ds = document.createElement("div");
-    ds.className = "ds";
+    ds.className = "ds" + (opts.warn ? " warn" : "");
     ds.textContent = desc;
-    if (opts.warn) ds.style.color = "#e0b341";   // amber caution (native-Linux)
     t.appendChild(ic);
     t.appendChild(tl);
     t.appendChild(ds);
@@ -1104,9 +1203,7 @@
   // Transient busy overlay inside the window (keeps the tiles intact underneath).
   function fxBusy(win, msg) {
     var b = document.createElement("div");
-    b.style.cssText = "position:absolute;inset:0;display:flex;flex-direction:column;align-items:center;" +
-      "justify-content:center;gap:14px;background:rgba(35,38,45,.9);z-index:5;color:#dcdedf;" +
-      "font-size:14px;text-align:center;padding:24px;";
+    b.className = "lumen-fx-busy";
     b.innerHTML = '<div class="lumen-fx-spin"></div><div></div>';
     b.lastChild.textContent = msg;
     win.appendChild(b);

@@ -344,15 +344,30 @@ function engine.build(config, root, options)
       asset.url = prefix .. url_encode_path(asset.path)
     end
   end
-  local payload = json.encode({ native=config.active, revision=version, palette=palette, assets=assets,
+  local build_sig = json.encode({ native=config.active, revision=version, palette=palette, assets=assets })
+  local build_hash = 0
+  for i = 1, #build_sig do
+    build_hash = (build_hash * 131 + build_sig:byte(i)) % 2147483647
+  end
+  local build_id = string.format("%08x", build_hash)
+  local payload = json.encode({ native=config.active, revision=version, build=build_id, palette=palette, assets=assets,
     promotePopup=false })
   local js = [[(function(P){
     window.__lumenThemePaletteSeed={theme:P.native,revision:P.revision,colors:P.palette||[]};
+    var swapGen=(window.__lumenThemeSwapGen||0)+1;
+    window.__lumenThemeSwapGen=swapGen;
+    function isStaleNode(n){
+      if(!n||!n.id)return false;
+      if(n.id==="lumen-theme-prepaint"||n.id==="lumen-theme-transition"||n.id==="lumen-theme-transition-style")return false;
+      if(n.id.indexOf("lumen-theme-"+P.native+"-")!==0)return true;
+      if(P.build&&n.dataset&&n.dataset.lumenThemeBuild&&n.dataset.lumenThemeBuild!==P.build)return true;
+      return false;
+    }
+    var staleNodes=[];
     Array.from(document.querySelectorAll('[id^="lumen-theme-"]')).forEach(function(n){
       if(n.id==="lumen-theme-prepaint"||n.id==="lumen-theme-transition"||n.id==="lumen-theme-transition-style")return;
-      if(n.id.indexOf("lumen-theme-"+P.native+"-")!==0)n.remove();
+      if(isStaleNode(n))staleNodes.push(n);
     });
-    var oldCompat=document.getElementById("lumen-luatools-icon-compat");if(oldCompat)oldCompat.remove();
     var probe=[document.title||window.title||"",location.href||""];
     if(document.body) probe=probe.concat(Array.from(document.body.classList).map(function(x){return "."+x}));
     if(document.documentElement) probe=probe.concat(Array.from(document.documentElement.classList).map(function(x){return "."+x}));
@@ -366,8 +381,35 @@ function engine.build(config, root, options)
     })}
     var seenAssets={};
     Array.from(document.querySelectorAll("[data-lumen-theme-asset]")).forEach(function(n){
+      if(isStaleNode(n))return;
       if(n.dataset&&n.dataset.lumenThemeAsset)seenAssets[n.dataset.lumenThemeAsset]=true;
     });
+    var pendingLinks=[];
+    var committed=false;
+    var failSafeTimer=null;
+    function commitSwap(){
+      if(committed||window.__lumenThemeSwapGen!==swapGen)return;
+      committed=true;
+      if(failSafeTimer){clearTimeout(failSafeTimer);failSafeTimer=null;}
+      staleNodes.forEach(function(n){if(n&&n.parentNode)n.remove();});
+      var oldCompat=document.getElementById("lumen-luatools-icon-compat");if(oldCompat)oldCompat.remove();
+      var compat=document.createElement("style");
+      compat.id="lumen-luatools-icon-compat";
+      compat.textContent=]] .. json.encode(LUATOOLS_COMPAT_CSS) .. [[;
+      (document.head||document.documentElement).appendChild(compat);
+      window.__lumenThemeApplied=P.native;
+      window.__lumenThemeBuild=P.build;
+      requestAnimationFrame(function(){requestAnimationFrame(function(){
+        if(window.__lumenThemeSwapGen!==swapGen)return;
+        var t=document.getElementById("lumen-theme-transition");if(t)t.remove();
+        var ts=document.getElementById("lumen-theme-transition-style");if(ts)ts.remove();
+      })});
+    }
+    function maybeCommit(){
+      if(committed||window.__lumenThemeSwapGen!==swapGen)return;
+      if(pendingLinks.some(function(l){return l.dataset.lumenThemeLoaded!=="1"&&!l.sheet}))return;
+      commitSwap();
+    }
     P.assets.forEach(function(a,i){
       if(a.browserOnly&&location.hostname==="steamloopback.host")return;
       if(!hit(a.affects||[".*"])) return;
@@ -375,29 +417,26 @@ function engine.build(config, root, options)
       var previous=assetKey&&seenAssets[assetKey]?[1]:[];
       if(previous.length)return;
       var id="lumen-theme-"+P.native+"-"+a.kind+"-"+i;
+      var existing=document.getElementById(id);
+      if(existing&&!isStaleNode(existing)) return;
+      if(existing)id="lumen-theme-"+P.native+"-"+(P.build||"next")+"-"+a.kind+"-"+i;
       if(document.getElementById(id)) return;
       if(a.kind==="css"){
-        var s;if(a.body){s=document.createElement("style");s.textContent=a.body}else{s=document.createElement("link");s.rel="stylesheet";s.href=a.url}s.id=id;if(assetKey){s.dataset.lumenThemeAsset=assetKey;seenAssets[assetKey]=true;}
+        var s;if(a.body){s=document.createElement("style");s.textContent=a.body;s.dataset.lumenThemeLoaded="1"}else{s=document.createElement("link");s.rel="stylesheet";s.href=a.url;s.dataset.lumenThemeLoaded="0";pendingLinks.push(s);var done=function(){s.dataset.lumenThemeLoaded="1";maybeCommit()};s.addEventListener("load",done,{once:true});s.addEventListener("error",done,{once:true})}s.id=id;if(P.build)s.dataset.lumenThemeBuild=P.build;if(assetKey){s.dataset.lumenThemeAsset=assetKey;seenAssets[assetKey]=true;}
         (document.head||document.documentElement).appendChild(s);
       }else{
         var s=document.createElement("script");s.id=id;s.type="module";
         s.src=a.body?URL.createObjectURL(new Blob([a.body],{type:"text/javascript"})):a.url;
+        if(P.build)s.dataset.lumenThemeBuild=P.build;
         if(assetKey){s.dataset.lumenThemeAsset=assetKey;seenAssets[assetKey]=true;}(document.head||document.documentElement).appendChild(s);
       }
     });
-    // Keep LuaTools icon glyphs and Store page action buttons visible above
-    // theme stylesheets regardless of which custom theme is active.
-    if(!document.getElementById("lumen-luatools-icon-compat")){
-      var compat=document.createElement("style");
-      compat.id="lumen-luatools-icon-compat";
-      compat.textContent=]] .. json.encode(LUATOOLS_COMPAT_CSS) .. [[;
-      (document.head||document.documentElement).appendChild(compat);
+    if(pendingLinks.length===0){
+      commitSwap();
+    }else{
+      failSafeTimer=setTimeout(commitSwap,4000);
+      setTimeout(maybeCommit,0);
     }
-    window.__lumenThemeApplied=P.native;
-    requestAnimationFrame(function(){requestAnimationFrame(function(){
-      var t=document.getElementById("lumen-theme-transition");if(t)t.remove();
-      var ts=document.getElementById("lumen-theme-transition-style");if(ts)ts.remove();
-    })});
   })(]] .. payload .. ")"
   local virtual_cache, virtual_cache_count, virtual_cache_bytes = {}, 0, 0
   local function virtual_provider(url)
@@ -471,7 +510,7 @@ function engine.build(config, root, options)
   local webkit_early_js = nil
   if #webkit_assets > 0 then
     local webkit_payload = json.encode({
-      native=config.active, revision=version, palette=palette, assets=webkit_assets,
+      native=config.active, revision=version, build=build_id, palette=palette, assets=webkit_assets,
     })
     webkit_early_js = [[(function(P){
       if(location.hostname==="steamloopback.host"||location.protocol==="about:")return;
@@ -482,16 +521,24 @@ function engine.build(config, root, options)
         }).filter(Boolean);
         return {a:a,ms:ms};
       });
+      function isStaleNode(n){
+        if(!n||!n.id)return false;
+        if(n.id==="lumen-theme-prepaint"||n.id==="lumen-theme-transition"||n.id==="lumen-theme-transition-style")return false;
+        if(n.id.indexOf("lumen-theme-"+P.native+"-")!==0)return true;
+        if(P.build&&n.dataset&&n.dataset.lumenThemeBuild&&n.dataset.lumenThemeBuild!==P.build)return true;
+        return false;
+      }
       function inject(){
         var root=document.head||document.documentElement;
         if(!root)return false;
         var href=location.href||"", title=document.title||"";
-        var seen={};
+        var staleNodes=[], seen={};
         Array.from(document.querySelectorAll('[id^="lumen-theme-"]')).forEach(function(n){
           if(n.id==="lumen-theme-prepaint"||n.id==="lumen-theme-transition"||n.id==="lumen-theme-transition-style")return;
-          if(n.id.indexOf("lumen-theme-"+P.native+"-")!==0)n.remove();
+          if(isStaleNode(n))staleNodes.push(n);
         });
         Array.from(document.querySelectorAll("[data-lumen-theme-asset]")).forEach(function(n){
+          if(isStaleNode(n))return;
           if(n.dataset&&n.dataset.lumenThemeAsset)seen[n.dataset.lumenThemeAsset]=true;
         });
         compiled.forEach(function(entry,i){
@@ -500,12 +547,17 @@ function engine.build(config, root, options)
           var key=a.path?("css:"+a.path):null;
           if(key&&seen[key])return;
           var id="lumen-theme-"+P.native+"-webkit-css-"+i;
+          var existing=document.getElementById(id);
+          if(existing&&!isStaleNode(existing))return;
+          if(existing)id="lumen-theme-"+P.native+"-"+(P.build||"next")+"-webkit-css-"+i;
           if(document.getElementById(id))return;
           var s=document.createElement("style");
           s.id=id;s.textContent=a.body;s.dataset.lumenThemeLoaded="1";
+          if(P.build)s.dataset.lumenThemeBuild=P.build;
           if(key){s.dataset.lumenThemeAsset=key;seen[key]=true;}
           root.appendChild(s);
         });
+        staleNodes.forEach(function(n){if(n&&n.parentNode)n.remove();});
         var oldCompat=document.getElementById("lumen-luatools-icon-compat");
         if(oldCompat)oldCompat.remove();
         var compat=document.createElement("style");
@@ -520,7 +572,7 @@ function engine.build(config, root, options)
       }
     })(]] .. webkit_payload .. ")"
   end
-  local popup_payload = json.encode({native=config.active, revision=version,
+  local popup_payload = json.encode({native=config.active, revision=version, build=build_id,
     palette=palette, assets=popup_assets})
   local popup_hook = [[(function(P){
     window.__lumenPopupThemeHook=P.native;
@@ -587,11 +639,22 @@ function engine.build(config, root, options)
         var w=ctx&&ctx.window;if(!w||!w.document)return;var d=w.document;
         w.__lumenThemePaletteSeed={theme:P.native,revision:P.revision,colors:P.palette||[]};
         var guard=d.getElementById("lumen-theme-prepaint");
-        var already=w.__lumenThemeApplied===P.native;
+        var already=w.__lumenThemeApplied===P.native&&(!P.build||!w.__lumenThemeBuild||w.__lumenThemeBuild===P.build);
         if(!guard&&(!already||hold)){guard=d.createElement("style");guard.id="lumen-theme-prepaint";guard.textContent="body{visibility:hidden!important}";(d.head||d.documentElement).appendChild(guard)}
+        function isStaleNode(n){
+          if(!n||!n.id)return false;
+          if(n.id==="lumen-theme-prepaint"||n.id==="lumen-theme-transition"||n.id==="lumen-theme-transition-style")return false;
+          if(n.id.indexOf("lumen-theme-"+P.native+"-")!==0)return true;
+          if(P.build&&n.dataset&&n.dataset.lumenThemeBuild&&n.dataset.lumenThemeBuild!==P.build)return true;
+          return false;
+        }
         function reveal(force){
-          var nodes=Array.from(d.querySelectorAll('[data-lumen-theme-asset^="css:"]'));
+          var nodes=Array.from(d.querySelectorAll('[data-lumen-theme-asset^="css:"]')).filter(function(n){return !isStaleNode(n)});
           if(!force&&nodes.some(function(n){return n.tagName==="LINK"&&n.dataset.lumenThemeLoaded!=="1"&&!n.sheet}))return;
+          if(w.__lumenStaleThemeNodes){
+            w.__lumenStaleThemeNodes.forEach(function(n){if(n&&n.parentNode)n.remove()});
+            w.__lumenStaleThemeNodes=null;
+          }
           if(w.__lumenThemeRevealTimer){clearTimeout(w.__lumenThemeRevealTimer);w.__lumenThemeRevealTimer=null}
           if(w.__lumenThemePrepaintTimer){clearTimeout(w.__lumenThemePrepaintTimer);w.__lumenThemePrepaintTimer=null}
           var g=d.getElementById("lumen-theme-prepaint");if(g)g.remove();
@@ -616,16 +679,24 @@ function engine.build(config, root, options)
         var probe=[title,href].concat(classes);
         if(name)probe.push(name);
         if(title==="Steam Games List"||name==="SP Desktop_uid0"||href.indexOf("browserType=4")>=0)probe.push("Steam");
+        var staleNodes=[];
         Array.from(d.querySelectorAll('[id^="lumen-theme-"]')).forEach(function(n){
           if(n.id==="lumen-theme-prepaint"||n.id==="lumen-theme-transition"||n.id==="lumen-theme-transition-style")return;
-          if(n.id.indexOf("lumen-theme-"+P.native+"-")!==0)n.remove();
+          if(isStaleNode(n))staleNodes.push(n);
         });
         var seenAssets={};
         Array.from(d.querySelectorAll("[data-lumen-theme-asset]")).forEach(function(n){
+          if(isStaleNode(n))return;
           if(n.dataset&&n.dataset.lumenThemeAsset)seenAssets[n.dataset.lumenThemeAsset]=true;
         });
-        compiledAssets.forEach(function(entry,i){var a=entry.a;if(!matches(entry.m,probe,d))return;var key=a.path&&"css:"+a.path;if(key&&seenAssets[key])return;var id="lumen-theme-"+P.native+"-popup-css-"+i;if(d.getElementById(id))return;var s;if(a.body){s=d.createElement("style");s.textContent=a.body;s.dataset.lumenThemeLoaded="1"}else{s=d.createElement("link");s.rel="stylesheet";s.href=a.url;s.dataset.lumenThemeLoaded="0";var done=function(){s.dataset.lumenThemeLoaded="1";if(w.__lumenThemeReveal)w.__lumenThemeReveal(false)};s.addEventListener("load",done,{once:true});s.addEventListener("error",done,{once:true})}s.id=id;if(key){s.dataset.lumenThemeAsset=key;seenAssets[key]=true}(d.head||d.documentElement).appendChild(s)});
+        var hasPendingLink=false;
+        compiledAssets.forEach(function(entry,i){var a=entry.a;if(!matches(entry.m,probe,d))return;var key=a.path&&"css:"+a.path;if(key&&seenAssets[key])return;var id="lumen-theme-"+P.native+"-popup-css-"+i;var existing=d.getElementById(id);if(existing&&!isStaleNode(existing))return;if(existing)id="lumen-theme-"+P.native+"-"+(P.build||"next")+"-popup-css-"+i;if(d.getElementById(id))return;var s;if(a.body){s=d.createElement("style");s.textContent=a.body;s.dataset.lumenThemeLoaded="1"}else{s=d.createElement("link");s.rel="stylesheet";s.href=a.url;s.dataset.lumenThemeLoaded="0";hasPendingLink=true;var done=function(){s.dataset.lumenThemeLoaded="1";if(w.__lumenThemeReveal)w.__lumenThemeReveal(false)};s.addEventListener("load",done,{once:true});s.addEventListener("error",done,{once:true})}s.id=id;if(P.build)s.dataset.lumenThemeBuild=P.build;if(key){s.dataset.lumenThemeAsset=key;seenAssets[key]=true}(d.head||d.documentElement).appendChild(s)});
+        if(staleNodes.length){
+          if(hasPendingLink){w.__lumenStaleThemeNodes=staleNodes}
+          else{staleNodes.forEach(function(n){if(n&&n.parentNode)n.remove()})}
+        }
         w.__lumenThemeApplied=P.native;
+        w.__lumenThemeBuild=P.build;
         if(!hold)setTimeout(function(){reveal(false)},0);
       }catch(e){}
     }
@@ -649,7 +720,7 @@ function engine.build(config, root, options)
       }catch(e){}
     }
     function armDocument(){
-      var armKey=P.native+":"+P.revision;
+      var armKey=P.native+":"+P.revision+(P.build?":"+P.build:"");
       if(window.__lumenDocumentThemeArmed===armKey)return;
       if(!document.documentElement){setTimeout(armDocument,0);return}
       window.__lumenDocumentThemeArmed=armKey;
@@ -687,7 +758,7 @@ function engine.build(config, root, options)
       try{
         var pm=manager||(typeof g_PopupManager!=="undefined"?g_PopupManager:window.g_PopupManager);
         if(!pm||typeof pm.GetPopups!=="function"||typeof pm.AddPopupCreatedCallback!=="function")return false;
-        var key=P.native+":"+P.revision;
+        var key=P.native+":"+P.revision+(P.build?":"+P.build:"");
         if(window.__lumenPopupThemeInstalled===key){Array.from(pm.GetPopups()).forEach(schedule);return true}
         window.__lumenPopupThemeInstalled=key;
         var activeSchedule=function(ctx){if(window.__lumenPopupThemeInstalled===key)schedule(ctx)};
@@ -752,6 +823,15 @@ function engine.build(config, root, options)
       try{
         var desc=Object.getOwnPropertyDescriptor(window,"g_PopupManager");
         if(desc&&!desc.configurable)return;
+        if(desc&&(typeof desc.get==="function"||typeof desc.set==="function")){
+          var origGet=desc.get,origSet=desc.set;
+          Object.defineProperty(window,"g_PopupManager",{configurable:true,enumerable:true,
+            get:function(){return origGet?origGet.call(window):undefined},
+            set:function(next){if(origSet)origSet.call(window,next);install(next)}});
+          var cur=origGet?origGet.call(window):undefined;
+          if(cur)install(cur);
+          return;
+        }
         var value=desc&&desc.value;
         Object.defineProperty(window,"g_PopupManager",{configurable:true,enumerable:true,
           get:function(){return value},set:function(next){value=next;install(next)}});

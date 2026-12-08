@@ -95,7 +95,9 @@ class El {
     if (this.id === "lumen-moon-btn" && this.classList.contains("lumen-fallback-slot")) {
       const left = Number.parseFloat(this.style.values.left || "4");
       const top = Number.parseFloat(this.style.values.top || "4");
-      return { x: left, y: top, left, top, right: left + 32, bottom: top + 32, width: 32, height: 32 };
+      const width = Number.parseFloat(this.style.values.width || "26");
+      const height = Number.parseFloat(this.style.values.height || "26");
+      return { x: left, y: top, left, top, right: left + width, bottom: top + height, width, height };
     }
     return { x: 0, y: 0, left: 0, top: 0, right: 24, bottom: 20, width: 24, height: 20 };
   }
@@ -789,5 +791,422 @@ if (!headerFallback.rect || headerFallback.rect.left <= headerFallback.spacerRec
   process.exit(1);
 }
 console.log("ok   [fallback header]: adaptive rounded fallback avoids minLeft under custom headers");
+
+// ── Theme-agnostic geometric alignment & collision avoidance tests ──────────
+function makeRect(left, top, width, height) {
+  return { x: left, y: top, left, top, right: left + width, bottom: top + height, width, height };
+}
+
+function rectsOverlap(a, b) {
+  return a.left < b.right && a.right > b.left && a.top < b.bottom && a.bottom > b.top;
+}
+
+// 1. Vanilla Steam menubar: in-flow, align-self:center CSS, no sibling overlap;
+//    and hidden menubar (display:none) automatically routes to fallback.
+function runVanillaAndHiddenMenubarCheck() {
+  const { root, head, body, menubar, spacer } = buildShell(PT);
+  menubar.getBoundingClientRect = () => makeRect(0, 0, 260, 32);
+  spacer.getBoundingClientRect = () => makeRect(260, 0, 1200, 32);
+  const ctx = {
+    window: { innerWidth: 1920, innerHeight: 1080 },
+    document: makeDocument(root, head, body),
+    location: { hostname: "steamloopback.host" },
+    navigator: { language: "en" },
+    console: { log() {} },
+    setTimeout: () => 0,
+    clearTimeout: () => {},
+    getComputedStyle: () => ({
+      display: "flex", visibility: "visible", opacity: "1",
+      backgroundColor: "rgb(20, 20, 20)", color: "rgb(220, 220, 220)",
+      getPropertyValue: () => "",
+    }),
+    MutationObserver: class { observe() {} disconnect() {} },
+  };
+  vm.createContext(ctx);
+  vm.runInContext(SOURCE, ctx, { filename: "lumen_menu.js" });
+  const btn = findById(root, "lumen-moon-btn");
+  const style = findById(root, "lumen-menu-styles");
+
+  // Now test hidden menubar (display:none) without any configured theme key.
+  const h = buildShell(PT);
+  h.menubar.getBoundingClientRect = () => makeRect(0, 0, 0, 0);
+  h.spacer.getBoundingClientRect = () => makeRect(0, 0, 1400, 38);
+  const ctxHidden = {
+    window: { innerWidth: 1920, innerHeight: 1080 },
+    document: makeDocument(h.root, h.head, h.body),
+    location: { hostname: "steamloopback.host" },
+    navigator: { language: "en" },
+    console: { log() {} },
+    setTimeout: () => 0,
+    clearTimeout: () => {},
+    getComputedStyle: (el) => ({
+      display: el === h.menubar ? "none" : "flex",
+      visibility: "visible", opacity: "1",
+      backgroundColor: "rgb(20, 20, 20)", color: "rgb(220, 220, 220)",
+      getPropertyValue: () => "",
+    }),
+    MutationObserver: class { observe() {} disconnect() {} },
+  };
+  vm.createContext(ctxHidden);
+  vm.runInContext(SOURCE, ctxHidden, { filename: "lumen_menu.js" });
+  const hiddenBtn = findById(h.root, "lumen-moon-btn");
+  return {
+    vanillaNative: !!btn && menubar.contains(btn) && !btn.classList.contains("lumen-fallback"),
+    hasAlignSelf: !!(style && style.textContent.indexOf("align-self:center") >= 0),
+    hiddenPromoted: !!hiddenBtn && hiddenBtn.classList.contains("lumen-fallback"),
+  };
+}
+const vanillaCheck = runVanillaAndHiddenMenubarCheck();
+if (!vanillaCheck.vanillaNative || !vanillaCheck.hasAlignSelf || !vanillaCheck.hiddenPromoted) {
+  console.error("FAIL [vanilla/hidden menubar]:", vanillaCheck);
+  process.exit(1);
+}
+console.log("ok   [vanilla/hidden menubar]: native in-flow centered, hidden menubar auto-promotes");
+
+// 2. Hidden menubar + right-side uniform icon cluster (Minimal-Dark-like geometry)
+function runUniformRightClusterTest() {
+  const root = new El("div");
+  const head = new El("div"); root.appendChild(head);
+  const body = new El("div"); root.appendChild(body);
+  const headerWrap = new El("div"); body.appendChild(headerWrap);
+  headerWrap.getBoundingClientRect = () => makeRect(0, 0, 1920, 38);
+  const titlebar = new El("div"); headerWrap.appendChild(titlebar);
+  titlebar.getBoundingClientRect = () => makeRect(0, 0, 1920, 38);
+
+  const menubar = new El("div"); titlebar.appendChild(menubar);
+  menubar.getBoundingClientRect = () => makeRect(0, 0, 0, 0);
+  PT.forEach((label) => { const d = new El("div"); d.textContent = label; menubar.appendChild(d); });
+
+  const spacer = new El("div"); titlebar.appendChild(spacer);
+  spacer.getBoundingClientRect = () => makeRect(0, 0, 1510, 38);
+
+  const cluster = new El("div"); titlebar.appendChild(cluster);
+  cluster.getBoundingClientRect = () => makeRect(1520, 4, 392, 30);
+  const controlRects = [
+    makeRect(1520, 5, 28, 28), // bell (centerY = 19)
+    makeRect(1554, 4, 126, 30), // avatar (centerY = 19)
+    makeRect(1686, 5, 28, 28), // chat (centerY = 19)
+    makeRect(1720, 5, 28, 28), // downloads (centerY = 19)
+    makeRect(1794, 5, 118, 28), // window controls (centerY = 19)
+  ];
+  controlRects.forEach((r) => {
+    const b = new El("button");
+    b.getBoundingClientRect = () => r;
+    cluster.appendChild(b);
+  });
+
+  const doc = makeDocument(root, head, body);
+  doc.elementFromPoint = (x) => (x < 1510 ? spacer : cluster);
+  const ctx = {
+    window: { innerWidth: 1920, innerHeight: 1080, __lumenConfiguredTheme: "uniform-right-theme" },
+    document: doc,
+    location: { hostname: "steamloopback.host" },
+    navigator: { language: "en" },
+    console: { log() {} },
+    setTimeout: () => 0,
+    clearTimeout: () => {},
+    getComputedStyle: (el) => ({
+      display: el === menubar ? "none" : "flex",
+      visibility: "visible", opacity: "1",
+      backgroundColor: "rgb(20, 20, 20)", color: "rgb(220, 220, 220)",
+      getPropertyValue: () => "",
+    }),
+    MutationObserver: class { observe() {} disconnect() {} },
+  };
+  vm.createContext(ctx);
+  vm.runInContext(SOURCE, ctx, { filename: "lumen_menu.js" });
+  const btn = findById(root, "lumen-moon-btn");
+  const r = btn.getBoundingClientRect();
+  const centerY = r.top + r.height / 2;
+  const overlaps = controlRects.some((cr) => rectsOverlap(r, cr));
+  const gap = 1520 - r.right;
+  return { r, centerY, overlaps, gap };
+}
+const uniform = runUniformRightClusterTest();
+if (uniform.overlaps || uniform.centerY !== 19 || uniform.r.height !== 28 || uniform.gap < 4 || uniform.gap > 12) {
+  console.error("FAIL [uniform right cluster]:", uniform);
+  process.exit(1);
+}
+console.log("ok   [uniform right cluster]: exact centerY=19, matched 28px height, clean gap, zero overlap");
+
+// 3. Hidden menubar + right-side pill row with top offset (Material-like geometry)
+function runOffsetPillRowTest() {
+  const root = new El("div");
+  const head = new El("div"); root.appendChild(head);
+  const body = new El("div"); root.appendChild(body);
+  const headerWrap = new El("div"); body.appendChild(headerWrap);
+  headerWrap.getBoundingClientRect = () => makeRect(0, 0, 1920, 36);
+  const titlebar = new El("div"); headerWrap.appendChild(titlebar);
+  titlebar.getBoundingClientRect = () => makeRect(0, 0, 1920, 36);
+
+  const menubar = new El("div"); titlebar.appendChild(menubar);
+  menubar.getBoundingClientRect = () => makeRect(0, 0, 0, 0);
+  PT.forEach((label) => { const d = new El("div"); d.textContent = label; menubar.appendChild(d); });
+
+  const spacer = new El("div"); titlebar.appendChild(spacer);
+  spacer.getBoundingClientRect = () => makeRect(0, 0, 1456, 36);
+
+  const pills = new El("div"); titlebar.appendChild(pills);
+  pills.getBoundingClientRect = () => makeRect(1460, 8, 452, 24);
+  const pillRects = [
+    makeRect(1460, 8, 52, 24),  // news pill (centerY = 20)
+    makeRect(1519, 8, 24, 24),  // bell (centerY = 20)
+    makeRect(1550, 8, 110, 24), // account pill (centerY = 20)
+  ];
+  pillRects.forEach((r) => {
+    const b = new El("button");
+    b.getBoundingClientRect = () => r;
+    pills.appendChild(b);
+  });
+
+  const doc = makeDocument(root, head, body);
+  doc.elementFromPoint = (x) => (x < 1456 ? spacer : pills);
+  const ctx = {
+    window: { innerWidth: 1920, innerHeight: 1080, __lumenConfiguredTheme: "pill-row-theme" },
+    document: doc,
+    location: { hostname: "steamloopback.host" },
+    navigator: { language: "en" },
+    console: { log() {} },
+    setTimeout: () => 0,
+    clearTimeout: () => {},
+    getComputedStyle: (el) => ({
+      display: el === menubar ? "none" : "flex",
+      visibility: "visible", opacity: "1",
+      backgroundColor: "rgb(20, 20, 20)", color: "rgb(220, 220, 220)",
+      getPropertyValue: () => "",
+    }),
+    MutationObserver: class { observe() {} disconnect() {} },
+  };
+  vm.createContext(ctx);
+  vm.runInContext(SOURCE, ctx, { filename: "lumen_menu.js" });
+  const btn = findById(root, "lumen-moon-btn");
+  const r = btn.getBoundingClientRect();
+  const centerY = r.top + r.height / 2;
+  const overlaps = pillRects.some((cr) => rectsOverlap(r, cr));
+  return { r, centerY, overlaps, gap: 1460 - r.right };
+}
+const pillRow = runOffsetPillRowTest();
+if (pillRow.overlaps || pillRow.centerY !== 20 || pillRow.r.height !== 24 || pillRow.r.top < 2 || pillRow.gap < 4 || pillRow.gap > 12) {
+  console.error("FAIL [offset pill row]:", pillRow);
+  process.exit(1);
+}
+console.log("ok   [offset pill row]: exact centerY=20, matched 24px height, no top clip, zero overlap");
+
+// 4. Transparent/collapsed menubar + left brand + centered nav + right window controls
+//    (SpaceTheme-like geometry): must anchor beside right window controls, NOT float
+//    orphaned in the empty gap between left brand and centered nav!
+function runCenteredNavLayoutTest() {
+  const root = new El("div");
+  const head = new El("div"); root.appendChild(head);
+  const body = new El("div"); root.appendChild(body);
+  const headerWrap = new El("div"); body.appendChild(headerWrap);
+  headerWrap.getBoundingClientRect = () => makeRect(0, 0, 1920, 46);
+
+  const titlebar = new El("div"); headerWrap.appendChild(titlebar);
+  titlebar.getBoundingClientRect = () => makeRect(0, 0, 1920, 46);
+
+  // Menubar: item 0 (brand) visible at 16..128; items 1..4 transparent text at 128..323
+  const menubar = new El("div"); titlebar.appendChild(menubar);
+  menubar.getBoundingClientRect = () => makeRect(0, 0, 323, 46);
+  const transparentItems = new Set();
+  const brandItem = new El("div");
+  brandItem.textContent = "Steam";
+  brandItem.getBoundingClientRect = () => makeRect(16, 0, 112, 46);
+  menubar.appendChild(brandItem);
+  ["View", "Friends", "Games", "Help"].forEach((label, i) => {
+    const item = new El("div");
+    item.textContent = label;
+    item.getBoundingClientRect = () => makeRect(128 + i * 48, 0, 48, 46);
+    transparentItems.add(item);
+    menubar.appendChild(item);
+  });
+
+  const spacer = new El("div"); titlebar.appendChild(spacer);
+  spacer.getBoundingClientRect = () => makeRect(323, 0, 1498, 46);
+
+  // Account cluster moved to bottom of window (off-band)
+  const account = new El("div"); titlebar.appendChild(account);
+  account.getBoundingClientRect = () => makeRect(16, 946, 283, 90);
+
+  // Window controls on right, overflowing left to 1794 with height 32 (centerY = 16)
+  const winCtrlWrap = new El("div"); titlebar.appendChild(winCtrlWrap);
+  winCtrlWrap.getBoundingClientRect = () => makeRect(1821, 0, 99, 46);
+  const winBtns = [
+    makeRect(1794, 0, 42, 32),
+    makeRect(1836, 0, 42, 32),
+    makeRect(1878, 0, 42, 32),
+  ];
+  winBtns.forEach((r) => {
+    const b = new El("button");
+    b.getBoundingClientRect = () => r;
+    winCtrlWrap.appendChild(b);
+  });
+
+  // Absolutely positioned centered SuperNav as sibling of titlebar inside headerWrap
+  const nav = new El("div"); headerWrap.appendChild(nav);
+  nav.getBoundingClientRect = () => makeRect(671, 0, 578, 46);
+  const navLinks = [
+    makeRect(671, 0, 120, 46),
+    makeRect(800, 0, 140, 46),
+    makeRect(950, 0, 150, 46),
+    makeRect(1110, 0, 139, 46),
+  ];
+  navLinks.forEach((r, idx) => {
+    const a = new El("a");
+    a.textContent = ["STORE", "LIBRARY", "COMMUNITY", "USER"][idx];
+    a.getBoundingClientRect = () => r;
+    nav.appendChild(a);
+  });
+
+  const allObstacles = [makeRect(16, 0, 112, 46), ...navLinks, ...winBtns];
+  const doc = makeDocument(root, head, body);
+  doc.elementFromPoint = (x) => {
+    if (x < 323) return menubar;
+    if (x >= 671 && x <= 1249) return nav;
+    if (x >= 1794) return winCtrlWrap;
+    return spacer;
+  };
+  const ctx = {
+    window: { innerWidth: 1920, innerHeight: 1080, __lumenConfiguredTheme: "centered-nav-theme" },
+    document: doc,
+    location: { hostname: "steamloopback.host" },
+    navigator: { language: "en" },
+    console: { log() {} },
+    setTimeout: () => 0,
+    clearTimeout: () => {},
+    getComputedStyle: (el) => ({
+      display: "flex", visibility: "visible", opacity: "1",
+      backgroundColor: "rgba(0, 0, 0, 0)",
+      color: transparentItems.has(el) ? "rgba(0, 0, 0, 0)" : "rgb(200, 200, 220)",
+      getPropertyValue: () => "",
+    }),
+    MutationObserver: class { observe() {} disconnect() {} },
+  };
+  vm.createContext(ctx);
+  vm.runInContext(SOURCE, ctx, { filename: "lumen_menu.js" });
+  const btn = findById(root, "lumen-moon-btn");
+  const r = btn.getBoundingClientRect();
+  const centerY = r.top + r.height / 2;
+  const overlaps = allObstacles.some((ob) => rectsOverlap(r, ob));
+  const gapToWinCtrls = 1794 - r.right;
+  const orphanedInLeftGap = r.left >= 128 && r.right <= 671;
+  return { r, centerY, overlaps, gapToWinCtrls, orphanedInLeftGap };
+}
+const centeredNav = runCenteredNavLayoutTest();
+if (centeredNav.overlaps || centeredNav.orphanedInLeftGap || centeredNav.centerY !== 16 ||
+    centeredNav.r.top < 2 || centeredNav.gapToWinCtrls < 4 || centeredNav.gapToWinCtrls > 12) {
+  console.error("FAIL [centered nav layout]:", centeredNav);
+  process.exit(1);
+}
+console.log("ok   [centered nav layout]: anchored beside right controls (not orphaned), centerY=16, zero overlap");
+
+// 5. Resize & theme-switch relocation without leaks or polling storms
+function runResizeAndThemeCleanupTest() {
+  const root = new El("div");
+  const head = new El("div"); root.appendChild(head);
+  const body = new El("div"); root.appendChild(body);
+  const titlebar = new El("div"); body.appendChild(titlebar);
+
+  let width = 1600;
+  let rightClusterLeft = 1360;
+  titlebar.getBoundingClientRect = () => makeRect(0, 0, width, 40);
+  const menubar = new El("div"); titlebar.appendChild(menubar);
+  menubar.getBoundingClientRect = () => makeRect(0, 0, 240, 40);
+  PT.forEach((label) => { const d = new El("div"); d.textContent = label; menubar.appendChild(d); });
+
+  const spacer = new El("div"); titlebar.appendChild(spacer);
+  spacer.getBoundingClientRect = () => makeRect(240, 0, rightClusterLeft - 240, 40);
+
+  const rightGroup = new El("div"); titlebar.appendChild(rightGroup);
+  rightGroup.getBoundingClientRect = () => makeRect(rightClusterLeft, 6, width - rightClusterLeft, 28);
+  const rightBtn = new El("button");
+  rightBtn.getBoundingClientRect = () => makeRect(rightClusterLeft, 6, 28, 28);
+  rightGroup.appendChild(rightBtn);
+
+  const listeners = { resize: [] };
+  const observers = [];
+  const resizeObservers = [];
+  const timers = [];
+  let nextTimerId = 1;
+  const win = {
+    get innerWidth() { return width; },
+    innerHeight: 900,
+    __lumenThemeApplied: "theme-x",
+    addEventListener(type, fn) { (listeners[type] = listeners[type] || []).push(fn); },
+    removeEventListener(type, fn) {
+      listeners[type] = (listeners[type] || []).filter((f) => f !== fn);
+    },
+  };
+  const doc = makeDocument(root, head, body);
+  doc.elementFromPoint = (x) => (x < rightClusterLeft ? spacer : rightGroup);
+  const ctx = {
+    window: win,
+    document: doc,
+    location: { hostname: "steamloopback.host" },
+    navigator: { language: "en" },
+    console: { log() {} },
+    setTimeout: (fn, delay) => { const id = nextTimerId++; timers.push({ id, fn, delay, cleared: false }); return id; },
+    clearTimeout: (id) => { const t = timers.find((x) => x.id === id); if (t) t.cleared = true; },
+    getComputedStyle: () => ({
+      display: "flex", visibility: "visible", opacity: "1",
+      backgroundColor: "rgb(20, 20, 20)", color: "rgb(220, 220, 220)",
+      getPropertyValue: () => "",
+    }),
+    MutationObserver: class {
+      constructor(cb) { this.cb = cb; this.disconnected = false; observers.push(this); }
+      observe() { this.observing = true; }
+      disconnect() { this.disconnected = true; this.observing = false; }
+    },
+    ResizeObserver: class {
+      constructor(cb) { this.cb = cb; this.disconnected = false; resizeObservers.push(this); }
+      observe() { this.observing = true; }
+      disconnect() { this.disconnected = true; this.observing = false; }
+    },
+  };
+  vm.createContext(ctx);
+  vm.runInContext(SOURCE, ctx, { filename: "lumen_menu.js" });
+
+  const initialRect = findById(root, "lumen-moon-btn").getBoundingClientRect();
+  const resizeListenersBefore = listeners.resize.length;
+
+  // Fire a burst of 5 resize events as window narrows from 1600 -> 1100
+  width = 1100;
+  rightClusterLeft = 880;
+  const timersBeforeBurst = timers.filter((t) => !t.cleared && t.delay === 16).length;
+  for (let i = 0; i < 5; i++) listeners.resize.forEach((fn) => fn());
+  const scheduledByBurst = timers.filter((t) => !t.cleared && t.delay === 16).length - timersBeforeBurst;
+
+  // Run the single coalesced reposition timer
+  const repositionJob = timers.find((t) => !t.cleared && t.delay === 16);
+  if (repositionJob) { repositionJob.cleared = true; repositionJob.fn(); }
+  const afterResizeRect = findById(root, "lumen-moon-btn").getBoundingClientRect();
+
+  // Switch back to default theme -> must remove resize listener and disconnect fallback ResizeObserver
+  win.__lumenThemeApplied = "";
+  const watchdog = timers.find((t) => !t.cleared && t.delay === 2000);
+  if (watchdog) { watchdog.cleared = true; watchdog.fn(); }
+  const resizeListenersAfterRestore = listeners.resize.length;
+  const activeResizeObserversAfterRestore = resizeObservers.filter((o) => !o.disconnected).length;
+
+  return {
+    initialRect,
+    afterResizeRect,
+    resizeListenersBefore,
+    scheduledByBurst,
+    resizeListenersAfterRestore,
+    activeResizeObserversAfterRestore,
+  };
+}
+const resizeCheck = runResizeAndThemeCleanupTest();
+if (resizeCheck.resizeListenersBefore !== 1 ||
+    resizeCheck.scheduledByBurst !== 1 ||
+    resizeCheck.afterResizeRect.right > 880 ||
+    resizeCheck.afterResizeRect.left >= resizeCheck.initialRect.left ||
+    resizeCheck.resizeListenersAfterRestore !== 0 ||
+    resizeCheck.activeResizeObserversAfterRestore !== 0) {
+  console.error("FAIL [resize/theme cleanup]:", resizeCheck);
+  process.exit(1);
+}
+console.log("ok   [resize/theme cleanup]: coalesced resize relocation + zero listener/observer leaks");
 
 console.log("\nall ok");

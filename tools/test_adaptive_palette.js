@@ -365,7 +365,11 @@ function assertWcagPalette(label, values) {
   const accent = parseColor(values["--lumen-theme-accent"]);
   const accentText = parseColor(values["--lumen-theme-accent-text"]);
   const borderRgba = parseRgba(values["--lumen-theme-border"]);
-  assert(bg && panel && side && raised && text && muted && accent && accentText && borderRgba,
+  const danger = parseColor(values["--lumen-theme-danger"]);
+  const warn = parseColor(values["--lumen-theme-warn"]);
+  const success = parseColor(values["--lumen-theme-success"]);
+  assert(bg && panel && side && raised && text && muted && accent && accentText && borderRgba
+      && danger && warn && success,
     label + ": incomplete adaptive palette");
 
   for (const [name, surface] of [["bg", bg], ["panel", panel], ["side", side], ["raised", raised]]) {
@@ -377,6 +381,11 @@ function assertWcagPalette(label, values) {
     const mutedRatio = wcagContrast(muted, surface);
     assert(mutedRatio >= 4.5,
       label + ": muted text contrast on " + name + " failed WCAG AA (" + mutedRatio.toFixed(2) + ":1)");
+    for (const [statusName, statusColor] of [["danger", danger], ["warn", warn], ["success", success]]) {
+      const statusRatio = wcagContrast(statusColor, surface);
+      assert(statusRatio >= 4.5,
+        label + ": " + statusName + " contrast on " + name + " failed WCAG AA (" + statusRatio.toFixed(2) + ":1)");
+    }
   }
 
   const accentTextRatio = wcagContrast(accentText, accent);

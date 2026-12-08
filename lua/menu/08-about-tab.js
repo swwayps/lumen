@@ -2,6 +2,11 @@
 // LM-FRAGMENT source fragment of lumen_menu, assembled in order into ONE IIFE
 // LM-FRAGMENT by boot.lua (read_menu_js). Not a standalone module. See 01-core.js.
 
+  // Session cache for GetAboutVersions so reopening the About tab renders
+  // immediately without flashing spinners, then revalidates quietly in the
+  // background.
+  var _aboutVersionsCache = null;
+
   // The About tab: shows the installed vs latest release of each of the three
   // stack components (slsteam-moon / Lumen / LuaTools plugin) and an "Update
   // All" that opens a terminal running the installer. Versions come from
@@ -60,28 +65,45 @@
       list.appendChild(row.el);
     });
 
-    function loadVersions() {
+    function applyVersionsData(data) {
+      var got = {};
+      (data.components || []).forEach(function (c) { got[c.key] = c; });
+      COMPS.forEach(function (c) {
+        var row = rowsByKey[c.key];
+        if (!row) return;
+        if (got[c.key]) row.fill(got[c.key]);
+        else row.fail();
+      });
+      var betaAvailable = typeof data.betaAvailable === "boolean"
+        ? data.betaAvailable
+        : (data.components || []).some(function (c) { return !!(c && c.betaAvailable); });
+      channelCard.fill(data.channel, betaAvailable);
+    }
+
+    function loadVersions(opts) {
+      var background = !!(opts && opts.background);
       return call("GetAboutVersions", {}).then(function (res) {
-        var data = JSON.parse(res);
+        var data = typeof res === "string" ? JSON.parse(res) : res;
         if (!data || !data.success) throw new Error((data && data.error) || "load failed");
-        var got = {};
-        (data.components || []).forEach(function (c) { got[c.key] = c; });
-        COMPS.forEach(function (c) {
-          var row = rowsByKey[c.key];
-          if (!row) return;
-          if (got[c.key]) row.fill(got[c.key]);
-          else row.fail();
-        });
-        var betaAvailable = typeof data.betaAvailable === "boolean"
-          ? data.betaAvailable
-          : (data.components || []).some(function (c) { return !!(c && c.betaAvailable); });
-        channelCard.fill(data.channel, betaAvailable);
+        _aboutVersionsCache = data;
+        applyVersionsData(data);
+        return data;
       })
       .catch(function (e) {
         log("GetAboutVersions", e);
+        if (background && _aboutVersionsCache) return;
         COMPS.forEach(function (c) { if (rowsByKey[c.key]) rowsByKey[c.key].fail(); });
         channelCard.fail();
       });
+    }
+
+    function retryVersions() {
+      COMPS.forEach(function (c) {
+        if (rowsByKey[c.key] && typeof rowsByKey[c.key].setLoading === "function") {
+          rowsByKey[c.key].setLoading();
+        }
+      });
+      return loadVersions();
     }
 
     function previewChannel(channel) {
@@ -94,7 +116,7 @@
     var actions = document.createElement("div");
     actions.className = "lumen-about-actions";
 
-    var channelCard = channelAction(S, saveChannel, loadVersions, previewChannel);
+    var channelCard = channelAction(S, saveChannel, loadVersions, previewChannel, retryVersions);
     actions.appendChild(channelCard.el);
 
     actions.appendChild(actionRow(S.uninstallTitle, S.uninstallDesc, S.uninstallBtn, {
@@ -163,13 +185,20 @@
     }));
 
     body.appendChild(actions);
-    loadVersions();
+    var loadPromise;
+    if (_aboutVersionsCache) {
+      applyVersionsData(_aboutVersionsCache);
+      loadPromise = loadVersions({ background: true });
+    } else {
+      loadPromise = loadVersions();
+    }
 
     // ── credit ─────────────────────────────────────────────────────────────
     var credit = document.createElement("div");
     credit.className = "lumen-about-credit";
     credit.textContent = "by SWay";
     body.appendChild(credit);
+    return loadPromise;
   }
 
   // One version row, rendered in a LOADING state first: name + a spinner where
@@ -191,14 +220,30 @@
     left.appendChild(channelHost);
     var vv = document.createElement("div");
     vv.className = "vv";
-    left.appendChild(vv);                  // version line: empty while loading
+    left.appendChild(vv);
     row.appendChild(left);
 
     var right = document.createElement("span");
     right.className = "lumen-about-right";
-    right.appendChild(spinnerEl());        // single loading spinner (pill slot)
     row.appendChild(right);
     var component = null;
+
+    function setLoading() {
+      component = null;
+      channelHost.textContent = "";
+      var pillSkel = document.createElement("span");
+      pillSkel.className = "lumen-skel lumen-skel-pill";
+      pillSkel.setAttribute("aria-hidden", "true");
+      channelHost.appendChild(pillSkel);
+      vv.textContent = "";
+      var lineSkel = document.createElement("span");
+      lineSkel.className = "lumen-skel lumen-skel-line";
+      lineSkel.setAttribute("aria-hidden", "true");
+      vv.appendChild(lineSkel);
+      right.textContent = "";
+      right.appendChild(spinnerEl());
+    }
+    setLoading();
 
     function setPill(state) {
       right.textContent = "";
@@ -231,9 +276,10 @@
     }
 
     function fail() {
+      if (component) return;
       vv.textContent = S.installed + ": " + S.unknown + "  \u00b7  " + S.latest + ": " + S.unknown;
       setPill("unknown");
-      renderChannel("stable");
+      channelHost.textContent = "";
     }
 
     function renderChannel(channel) {
@@ -252,13 +298,13 @@
       setPill(states[effective] || component.state);
     }
 
-    return { el: row, fill: fill, fail: fail, preview: preview };
+    return { el: row, fill: fill, fail: fail, preview: preview, setLoading: setLoading };
   }
 
   // Global Stable/Beta preference card. The backend persists the same requested
   // channel for all components; the non-interactive indicators above continue
   // to show each component's effective channel after Stable fallback.
-  function channelAction(S, saveChannel, refresh, preview) {
+  function channelAction(S, saveChannel, refresh, preview, onRetry) {
     var row = document.createElement("div");
     row.className = "lumen-about-act";
 
@@ -287,21 +333,70 @@
     host.appendChild(error);
     row.appendChild(host);
 
-    var current = "stable";
+    var loadingEl = document.createElement("span");
+    loadingEl.className = "lumen-channel-loading";
+    loadingEl.appendChild(spinnerEl());
+    var loadingLabel = document.createElement("span");
+    loadingLabel.textContent = S.channelChecking || S.checking || "Checking\u2026";
+    loadingEl.appendChild(loadingLabel);
+
+    var retryBtn = document.createElement("button");
+    retryBtn.type = "button";
+    retryBtn.className = "lumen-channel-retry";
+    retryBtn.textContent = S.retry || "Retry";
+    retryBtn.addEventListener("click", function () {
+      if (loaded) return;
+      failed = false;
+      sync();
+      if (typeof onRetry === "function") onRetry();
+      else refresh();
+    });
+
+    var current = null;
     var betaAvailable = false;
     var loaded = false;
+    var failed = false;
     var options = [];
     function sync() {
+      if (!loaded) {
+        control.classList.remove("single-only");
+        if (typeof control.removeAttribute === "function") control.removeAttribute("data-channel");
+        options.forEach(function (btn) {
+          btn.style.display = "none";
+          btn.disabled = true;
+          btn.classList.remove("active");
+          btn.setAttribute("aria-pressed", "false");
+        });
+        if (failed) {
+          control.classList.remove("is-loading");
+          control.classList.add("is-error");
+          control.setAttribute("aria-busy", "false");
+          desc.textContent = S.channelUnavailable || S.channelDesc;
+          if (loadingEl.parentNode) loadingEl.remove();
+          if (!retryBtn.parentNode) control.appendChild(retryBtn);
+        } else {
+          control.classList.remove("is-error");
+          control.classList.add("is-loading");
+          control.setAttribute("aria-busy", "true");
+          desc.textContent = S.channelDesc;
+          if (retryBtn.parentNode) retryBtn.remove();
+          if (!loadingEl.parentNode) control.appendChild(loadingEl);
+        }
+        return;
+      }
+
+      control.classList.remove("is-loading", "is-error");
+      if (loadingEl.parentNode) loadingEl.remove();
+      if (retryBtn.parentNode) retryBtn.remove();
+      if (!control.classList.contains("busy")) {
+        control.setAttribute("aria-busy", "false");
+      }
       var effective = betaAvailable ? current : "stable";
       control.setAttribute("data-channel", effective);
       control.classList[betaAvailable ? "remove" : "add"]("single-only");
-      if (loaded) {
-        desc.textContent = betaAvailable
-          ? S.channelDesc
-          : (S.channelDescStableOnly || S.channelDesc);
-      } else {
-        desc.textContent = S.channelDesc;
-      }
+      desc.textContent = betaAvailable
+        ? S.channelDesc
+        : (S.channelDescStableOnly || S.channelDesc);
       options.forEach(function (btn) {
         var isBeta = btn.getAttribute("data-channel") === "beta";
         var active = btn.getAttribute("data-channel") === effective;
@@ -311,6 +406,7 @@
           btn.style.display = betaAvailable ? "" : "none";
           btn.disabled = !betaAvailable;
         } else {
+          btn.style.display = "";
           btn.disabled = !betaAvailable;
         }
       });
@@ -325,7 +421,7 @@
       btn.textContent = opt.label;
       btn.setAttribute("data-channel", opt.value);
       btn.addEventListener("click", function () {
-        if (!betaAvailable || control.classList.contains("busy") || current === opt.value) return;
+        if (!loaded || !betaAvailable || control.classList.contains("busy") || current === opt.value) return;
         var previous = current;
         current = opt.value;
         sync();
@@ -355,6 +451,7 @@
       el: row,
       fill: function (channel, hasBeta) {
         loaded = true;
+        failed = false;
         betaAvailable = hasBeta === true;
         current = (channel === "beta" && betaAvailable) ? "beta" : "stable";
         sync();
@@ -362,6 +459,10 @@
       fail: function () {
         control.classList.remove("busy");
         control.setAttribute("aria-busy", "false");
+        if (!loaded) {
+          failed = true;
+          sync();
+        }
       },
     };
   }

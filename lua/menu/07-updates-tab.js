@@ -1489,7 +1489,20 @@
     }
 
     var renderGeneration = _gameUpdatesGeneration;
-    listWrap.textContent = "Loading\u2026";
+    listWrap.textContent = "";
+    var guLoading = typeof lumenLoadingState === "function"
+      ? lumenLoadingState(GU.loading || "Loading\u2026")
+      : (function () {
+          var box = document.createElement("div");
+          box.className = "lumen-loading-state";
+          var sp = document.createElement("span");
+          sp.className = "lumen-spin";
+          var tx = document.createElement("span");
+          tx.textContent = GU.loading || "Loading\u2026";
+          box.appendChild(sp); box.appendChild(tx);
+          return box;
+        })();
+    listWrap.appendChild(guLoading);
     return preloadGameUpdates()
       .then(function (data) {
         if (renderGeneration !== _gameUpdatesGeneration) return;

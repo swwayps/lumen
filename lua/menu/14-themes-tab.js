@@ -153,19 +153,44 @@
     var m=openThemeLookupModal(id,body,refresh);
     m.resolve(theme);
   }
+  var themeApplying=false;
   function applyThemeConfig(patch, body) {
+    if(themeApplying)return Promise.resolve();
+    themeApplying=true;
     var transaction=Object.assign({},patch,{reload:true});
     try{sessionStorage.setItem("lumen-return-tab","themes")}catch(e){}
     showThemeApplying(body);
     return themeCall("LumenThemesSetConfig",transaction).then(parseThemeReply).then(function(){
-      return call("__lumenRestartJSContext",{});
+      return call("__lumenRestartJSContext",{}).then(function(raw){
+        var res;
+        try{res=typeof raw==="string"?JSON.parse(raw):raw}catch(e){}
+        if(res&&res.ok===false){
+          themeApplying=false;
+          clearThemeApplying();
+        }
+        return raw;
+      });
     }).catch(function(e){
+      themeApplying=false;
       clearThemeApplying();body.textContent="";themeError(body,e);
     });
   }
 
+  function themeLoadingEl(label) {
+    if (typeof lumenLoadingState === "function") return lumenLoadingState(label);
+    var box = document.createElement("div");
+    box.className = "lumen-loading-state";
+    var spin = document.createElement("span");
+    spin.className = "lumen-spin";
+    var text = document.createElement("span");
+    text.textContent = label;
+    box.appendChild(spin);
+    box.appendChild(text);
+    return box;
+  }
+
   function renderThemes(body) {
-    var S=themeStrings(); body.textContent=S.loading;
+    var S=themeStrings(); body.textContent=""; body.appendChild(themeLoadingEl(S.loading));
     themeCall("LumenThemesStatus",{}).then(parseThemeReply).then(function(state){
       body.textContent=""; var cfg=state.config||{};
       function refresh(){renderThemes(body)}

@@ -159,6 +159,9 @@ async function main() {
 
   const first = h.newPanel();
   h.gu.renderGameUpdates(first);
+  assert(walk(first).some((el) => el.className === "lumen-loading-state")
+      && walk(first).some((el) => el.className === "lumen-spin"),
+    "uncached Game Updates tab must show animated loading state before RPC resolves");
   await settle();
   assert(h.fetches() === 1, "the first render must load the list once");
   assert(cards(first).length === 1, "the first render must paint the loaded games");

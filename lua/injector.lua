@@ -721,6 +721,7 @@ local function conn_new(target, assets, registry, manager, recovery, browser_tar
     visibility_probe_id = nil,
     doc_script_ids = {},
     pending_doc_script_ids = {},
+    stale_doc_script_ids = {},
     webkit_doc_installed = false,
     pending_rpcs = {},
   }, Conn)
@@ -1139,6 +1140,13 @@ function Conn:_dispatch_binding_req(req)
     end
   else
     result = injector.dispatch_method(self.registry, req.fn, req.args)
+    if req.fn == "ApplySettingsChanges" and self.manager
+        and type(self.manager.invalidate_luatools_settings_cache) == "function" then
+      local ok_dec, decoded = pcall(json.decode, result)
+      if ok_dec and type(decoded) == "table" and decoded.success == true then
+        self.manager:invalidate_luatools_settings_cache(self)
+      end
+    end
   end
   -- Resolve the page-side promise. id + result passed as JS string literals.
   self:_resolve_binding(id, result)
@@ -1194,6 +1202,14 @@ function Conn:drain()
             and recovery_url then
           self.anonymous_reloaded = true
           send_cmd(c, self.session, "Page.navigate", { url = recovery_url })
+        end
+      elseif (m.kind == "result" or m.kind == "error")
+          and self.stale_doc_script_ids and self.stale_doc_script_ids[m.id] then
+        self.stale_doc_script_ids[m.id] = nil
+        local ident = m.kind == "result" and m.result and m.result.identifier
+        if type(ident) == "string" and ident ~= "" and self.sock and self.session then
+          pcall(send_cmd, self.sock, self.session,
+            "Page.removeScriptToEvaluateOnNewDocument", { identifier = ident })
         end
       elseif (m.kind == "result" or m.kind == "error")
           and self.pending_doc_script_ids and self.pending_doc_script_ids[m.id] then
@@ -1384,6 +1400,7 @@ function Conn:close()
   end
   self.doc_script_ids = {}
   self.pending_doc_script_ids = {}
+  self.stale_doc_script_ids = {}
   self.webkit_doc_installed = false
   if self.sock then pcall(function() self.sock:close() end) end
   self.sock = nil
@@ -1904,6 +1921,9 @@ function injector.new(opts)
     gamepad_ui = false,  -- refreshed from Steam's current CEF target markers
     on_ui_ready = opts.on_ui_ready,
     visible_views = {},  -- browser ws_url -> true, reported by visibilitychange
+    theme_generation = 0,
+    pending_theme_generation = nil,
+    active_theme_generation = 0,
   }, State)
 end
 
@@ -1949,6 +1969,7 @@ function State:observe_shared_generation(targets)
   self.ui_ready = false
   self.early_grace_deadline = nil
   self.theme_reload_pending = nil
+  self.theme_reload_cleared = nil
   self.theme_reload_deadline = nil
   self.backoff = 1
   self.next_attempt = 0
@@ -2040,6 +2061,7 @@ function State:_sync_targets(targets, channels, early)
         or #(old.deferred_js or {}) ~= #(new.deferred_js or {})
         or (old.polyfill ~= nil) ~= (new.polyfill ~= nil)
         or (old.virtual_provider ~= nil) ~= (new.virtual_provider ~= nil)
+        or old.virtual_provider ~= new.virtual_provider
         or old.webkit_early_js ~= new.webkit_early_js
         or existing.browser_target ~= (r.browser == true)
         or existing.early ~= (early == true)
@@ -2147,12 +2169,18 @@ function State:set_channels(channels, preserve_control)
   return self:_sync_browser_gateway()
 end
 function State:queue_channels(channels)
+  self.theme_generation = (self.theme_generation or 0) + 1
   self.pending_channels = channels
+  self.pending_theme_generation = self.theme_generation
+  return self.theme_generation
 end
 function State:commit_pending_channels()
   if not self.pending_channels then return false end
   local pending = self.pending_channels
+  local gen = self.pending_theme_generation or (self.theme_generation or 0)
   self.pending_channels = nil
+  self.pending_theme_generation = nil
+  self.active_theme_generation = gen
   local transition = injector.theme_transition_expr()
   for _, conn in pairs(self.conns) do
     if conn.sock and conn.title ~= "SharedJSContext" then
@@ -2183,7 +2211,18 @@ function State:commit_pending_channels()
         end
         conn.doc_script_ids = {}
       end
-      conn.pending_doc_script_ids = conn.pending_doc_script_ids or {}
+      -- Any still-in-flight Page.addScriptToEvaluateOnNewDocument replies from
+      -- an earlier theme switch must be revoked as soon as their identifier
+      -- arrives so stale theme scripts never linger across consecutive switches.
+      conn.stale_doc_script_ids = conn.stale_doc_script_ids or {}
+      if conn.pending_doc_script_ids then
+        for cmd_id in pairs(conn.pending_doc_script_ids) do
+          conn.stale_doc_script_ids[cmd_id] = true
+        end
+        conn.pending_doc_script_ids = {}
+      else
+        conn.pending_doc_script_ids = {}
+      end
       if reload_guard then
         local id = conn.session._id + 1
         if send_cmd(conn.sock, conn.session, "Page.addScriptToEvaluateOnNewDocument",
@@ -2593,6 +2632,18 @@ function State:_close_shell_overlay()
     local u = conn.url or ""
     if conn.sock and (injector.is_menu_shell_title(conn.title)
         or u:find("browserType=4", 1, true)) then
+      send_cmd(conn.sock, conn.session, "Runtime.evaluate",
+        { expression = expr, returnByValue = true })
+    end
+  end
+end
+
+function State:invalidate_luatools_settings_cache(exclude_conn)
+  local expr = "try{if(window.__LuaToolsSettings){window.__LuaToolsSettings.schema=null;"
+    .. "if(window.__LuaToolsSettings.values&&window.__LuaToolsSettings.values.general){"
+    .. "delete window.__LuaToolsSettings.values.general.hubcapApiKey;}}}catch(e){}"
+  for _, conn in pairs(self.conns) do
+    if conn and conn ~= exclude_conn and conn.sock then
       send_cmd(conn.sock, conn.session, "Runtime.evaluate",
         { expression = expr, returnByValue = true })
     end

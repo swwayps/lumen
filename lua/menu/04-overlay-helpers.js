@@ -675,3 +675,18 @@
     w.appendChild(ic); w.appendChild(tx);
     wrap.appendChild(w);
   }
+
+  // Reusable animated loading placeholder (spinner + label) using adaptive theme tokens.
+  function lumenLoadingState(label) {
+    var box = document.createElement("div");
+    box.className = "lumen-loading-state";
+    box.setAttribute("role", "status");
+    box.setAttribute("aria-busy", "true");
+    var spin = document.createElement("span");
+    spin.className = "lumen-spin";
+    var text = document.createElement("span");
+    text.textContent = label || "Loading\u2026";
+    box.appendChild(spin);
+    box.appendChild(text);
+    return box;
+  }

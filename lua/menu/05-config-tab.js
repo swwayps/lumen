@@ -111,6 +111,7 @@
               log("SetSlsConfig failed for", entry.key, res);
               return;
             }
+            if (config && config.values) config.values[entry.key] = newVal;
             // Reflect the "Auto-update apps" switch on the Game Updates tab live
             // (grey/ungrey the per-game "Latest"). The restart prompt below is
             // about Steam re-checking updates; this is just the UI mirroring the
@@ -158,25 +159,45 @@
 
     var ctrl = document.createElement("span");
     ctrl.className = "lumen-ctrl";
-    var sw = document.createElement("label");
-    sw.className = "lumen-sw";
-    var cb = document.createElement("input");
-    cb.type = "checkbox";
-    cb.checked = window.__lumenFixesMenuEnabled !== false; // optimistic; refined below
-    var sl = document.createElement("span");
-    sl.className = "sl";
-    cb.addEventListener("change", function () {
-      var on = cb.checked;
-      call("LumenSetPluginPref", { key: "fixes_menu_enabled", value: on }).catch(function () {});
-      try {
-        window.__lumenFixesMenuEnabled = on;
-        if (!on) {
-          if (typeof window.__lumenRemoveFixesButton === "function") window.__lumenRemoveFixesButton();
-          else { var b = document.getElementById("lumen-fixes-btn"); if (b) b.remove(); }
-        }
-      } catch (e) {}
-    });
-    sw.appendChild(cb); sw.appendChild(sl); ctrl.appendChild(sw);
+    var cb = null;
+    function mountToggle(checked) {
+      if (cb) {
+        cb.checked = !!checked;
+        return;
+      }
+      ctrl.textContent = "";
+      var sw = document.createElement("label");
+      sw.className = "lumen-sw";
+      cb = document.createElement("input");
+      cb.type = "checkbox";
+      cb.checked = !!checked;
+      var sl = document.createElement("span");
+      sl.className = "sl";
+      cb.addEventListener("change", function () {
+        var on = cb.checked;
+        call("LumenSetPluginPref", { key: "fixes_menu_enabled", value: on }).catch(function () {});
+        try {
+          window.__lumenFixesMenuEnabled = on;
+          if (!on) {
+            if (typeof window.__lumenRemoveFixesButton === "function") window.__lumenRemoveFixesButton();
+            else { var b = document.getElementById("lumen-fixes-btn"); if (b) b.remove(); }
+          }
+        } catch (e) {}
+      });
+      sw.appendChild(cb); sw.appendChild(sl); ctrl.appendChild(sw);
+    }
+
+    if (typeof window.__lumenFixesMenuEnabled === "boolean") {
+      mountToggle(window.__lumenFixesMenuEnabled);
+    } else {
+      var loading = document.createElement("span");
+      loading.className = "lumen-ctrl-loading";
+      loading.setAttribute("aria-busy", "true");
+      var spin = document.createElement("span");
+      spin.className = "lumen-spin";
+      loading.appendChild(spin);
+      ctrl.appendChild(loading);
+    }
     row.appendChild(ctrl);
     body.appendChild(row);
 
@@ -185,9 +206,283 @@
       .then(function (res) {
         var p; try { p = JSON.parse(res); } catch (e) {}
         if (p && p.success && p.prefs) {
-          cb.checked = p.prefs.fixes_menu_enabled !== false;
-          try { window.__lumenFixesMenuEnabled = cb.checked; } catch (e) {}
+          var enabled = p.prefs.fixes_menu_enabled !== false;
+          mountToggle(enabled);
+          try { window.__lumenFixesMenuEnabled = enabled; } catch (e) {}
+        } else if (!cb) {
+          mountToggle(true);
         }
       })
-      .catch(function () {});
+      .catch(function () {
+        if (!cb) mountToggle(true);
+      });
+
+    renderHubcapKeyRow(body, P);
+  }
+
+  var _hubcapRefreshFn = null;
+  var HUBCAP_KEY_RE = /^smm_[0-9a-f]{96}$/;
+
+  function revalidateHubcapKey() {
+    if (typeof _hubcapRefreshFn === "function") {
+      return _hubcapRefreshFn();
+    }
+    return Promise.resolve();
+  }
+
+  // Hubcap API Key row synced bidirectionally with luatools-moon's own
+  // GetSettingsConfig / ApplySettingsChanges RPCs (general.hubcapApiKey).
+  // Never logs the key value and never flashes an empty input while loading.
+  function renderHubcapKeyRow(body, P) {
+    if (window.__lumenNoPlugin === true) {
+      _hubcapRefreshFn = null;
+      return;
+    }
+
+    var row = document.createElement("div");
+    row.className = "lumen-row lumen-hubcap-row";
+
+    var wrap = document.createElement("div");
+    wrap.className = "lumen-lblwrap";
+    var lbl = document.createElement("div");
+    lbl.className = "lbl";
+    lbl.textContent = P.hubcapLabel || "Hubcap API Key";
+    var d = document.createElement("div");
+    d.className = "lumen-desc";
+    d.textContent = P.hubcapDesc || "API key for Sadie (Hubcap) downloads. Synced with LuaTools settings.";
+    wrap.appendChild(lbl);
+    wrap.appendChild(d);
+    row.appendChild(wrap);
+
+    var ctrl = document.createElement("div");
+    ctrl.className = "lumen-ctrl lumen-hubcap-ctrl";
+
+    var loadingEl = document.createElement("div");
+    loadingEl.className = "lumen-hubcap-loading";
+    var spinner = document.createElement("span");
+    spinner.className = "lumen-spin";
+    var loadingText = document.createElement("span");
+    loadingText.textContent = P.hubcapLoading || "Loading\u2026";
+    loadingEl.appendChild(spinner);
+    loadingEl.appendChild(loadingText);
+    ctrl.appendChild(loadingEl);
+
+    row.appendChild(ctrl);
+    body.appendChild(row);
+
+    var savedKey = "";
+    var saving = false;
+    var dirty = false;
+    var controlsMounted = false;
+    var input = null;
+    var toggleBtn = null;
+    var saveBtn = null;
+    var clearBtn = null;
+    var statusEl = null;
+
+    function setStatus(text, kind) {
+      if (!statusEl) return;
+      statusEl.textContent = text || "";
+      statusEl.className = "lumen-hubcap-status" + (kind ? " " + kind : "");
+      statusEl.style.display = text ? "" : "none";
+    }
+
+    function syncButtons() {
+      if (!controlsMounted) return;
+      input.disabled = saving;
+      toggleBtn.disabled = saving;
+      saveBtn.disabled = saving;
+      clearBtn.disabled = saving;
+      clearBtn.style.display = savedKey ? "" : "none";
+    }
+
+    function invalidateLocalLuaToolsCache() {
+      try {
+        if (window.__LuaToolsSettings) {
+          window.__LuaToolsSettings.schema = null;
+          if (window.__LuaToolsSettings.values && window.__LuaToolsSettings.values.general) {
+            delete window.__LuaToolsSettings.values.general.hubcapApiKey;
+          }
+        }
+      } catch (e) {}
+    }
+
+    function resetMasking() {
+      if (!input || !toggleBtn) return;
+      input.type = "password";
+      toggleBtn.textContent = P.hubcapShow || "Show";
+      toggleBtn.setAttribute("aria-pressed", "false");
+    }
+
+    function persistKey(rawValue) {
+      if (saving || !controlsMounted) return;
+      var nextKey = String(rawValue == null ? "" : rawValue).trim();
+      input.value = nextKey;
+
+      if (nextKey !== "" && !HUBCAP_KEY_RE.test(nextKey)) {
+        setStatus(
+          P.hubcapInvalidFormat || "Invalid Hubcap API key format (expected smm_ followed by 96 hex characters).",
+          "err"
+        );
+        return;
+      }
+
+      saving = true;
+      setStatus(P.hubcapSaving || "Saving\u2026", "muted");
+      syncButtons();
+
+      call("ApplySettingsChanges", {
+        changesJson: JSON.stringify({ general: { hubcapApiKey: nextKey } }),
+      })
+        .then(function (res) {
+          var parsed = null;
+          try { parsed = typeof res === "string" ? JSON.parse(res) : res; } catch (e) {}
+          if (!parsed || parsed.success !== true) {
+            setStatus((parsed && parsed.error) || P.hubcapSaveError || "Failed to save key.", "err");
+            return;
+          }
+          var confirmed = nextKey;
+          if (parsed.values && parsed.values.general
+              && typeof parsed.values.general.hubcapApiKey === "string") {
+            confirmed = parsed.values.general.hubcapApiKey;
+          }
+          savedKey = confirmed;
+          input.value = confirmed;
+          dirty = false;
+          if (!confirmed) resetMasking();
+          invalidateLocalLuaToolsCache();
+          setStatus(confirmed ? (P.hubcapSaved || "Saved") : (P.hubcapCleared || "Cleared"), "ok");
+        })
+        .catch(function () {
+          setStatus(P.hubcapSaveError || "Failed to save key.", "err");
+        })
+        .then(function () {
+          saving = false;
+          syncButtons();
+        });
+    }
+
+    function mountControls(initialKey) {
+      ctrl.textContent = "";
+
+      var inputRow = document.createElement("div");
+      inputRow.className = "lumen-hubcap-input-row";
+
+      input = document.createElement("input");
+      input.type = "password";
+      input.className = "lumen-hubcap-input";
+      input.placeholder = P.hubcapPlaceholder || "Enter your Hubcap API key...";
+      input.autocomplete = "off";
+      input.spellcheck = false;
+      input.value = initialKey;
+
+      toggleBtn = document.createElement("button");
+      toggleBtn.type = "button";
+      toggleBtn.className = "lumen-hubcap-btn lumen-hubcap-toggle";
+      toggleBtn.textContent = P.hubcapShow || "Show";
+      toggleBtn.setAttribute("aria-pressed", "false");
+
+      saveBtn = document.createElement("button");
+      saveBtn.type = "button";
+      saveBtn.className = "lumen-hubcap-btn primary lumen-hubcap-save";
+      saveBtn.textContent = P.hubcapSave || "Save";
+
+      clearBtn = document.createElement("button");
+      clearBtn.type = "button";
+      clearBtn.className = "lumen-hubcap-btn danger lumen-hubcap-clear";
+      clearBtn.textContent = P.hubcapClear || "Clear";
+
+      toggleBtn.addEventListener("click", function () {
+        var reveal = input.type === "password";
+        input.type = reveal ? "text" : "password";
+        toggleBtn.textContent = reveal ? (P.hubcapHide || "Hide") : (P.hubcapShow || "Show");
+        toggleBtn.setAttribute("aria-pressed", reveal ? "true" : "false");
+      });
+
+      input.addEventListener("input", function () {
+        dirty = String(input.value || "").trim() !== savedKey;
+        if (statusEl && statusEl.textContent) setStatus("", "");
+      });
+
+      input.addEventListener("keydown", function (e) {
+        if (e && e.key === "Enter") {
+          if (typeof e.preventDefault === "function") e.preventDefault();
+          persistKey(input.value);
+        }
+      });
+
+      saveBtn.addEventListener("click", function () {
+        persistKey(input.value);
+      });
+
+      clearBtn.addEventListener("click", function () {
+        persistKey("");
+      });
+
+      inputRow.appendChild(input);
+      inputRow.appendChild(toggleBtn);
+      inputRow.appendChild(saveBtn);
+      inputRow.appendChild(clearBtn);
+
+      statusEl = document.createElement("div");
+      statusEl.className = "lumen-hubcap-status";
+      statusEl.setAttribute("aria-live", "polite");
+      statusEl.style.display = "none";
+
+      ctrl.appendChild(inputRow);
+      ctrl.appendChild(statusEl);
+      controlsMounted = true;
+      syncButtons();
+    }
+
+    function showUnavailable() {
+      if (controlsMounted) return;
+      ctrl.textContent = "";
+      var unavail = document.createElement("div");
+      unavail.className = "lumen-hubcap-status muted";
+      unavail.textContent = P.hubcapUnavailable || "Unavailable (LuaTools plugin not loaded).";
+      ctrl.appendChild(unavail);
+    }
+
+    function parseHubcapFromConfig(res) {
+      var data = null;
+      try { data = typeof res === "string" ? JSON.parse(res) : res; } catch (e) {}
+      if (!data || data.success !== true || !data.values || typeof data.values.general !== "object" || !data.values.general) {
+        return { ok: false };
+      }
+      if (!Object.prototype.hasOwnProperty.call(data.values.general, "hubcapApiKey")) {
+        return { ok: false };
+      }
+      var raw = data.values.general.hubcapApiKey;
+      return { ok: true, key: typeof raw === "string" ? raw : "" };
+    }
+
+    function fetchHubcapKey(isRevalidate) {
+      if (isRevalidate && (saving || dirty)) return Promise.resolve();
+      return call("GetSettingsConfig", {})
+        .then(function (res) {
+          if (row.isConnected === false) return;
+          var parsed = parseHubcapFromConfig(res);
+          if (!parsed.ok) {
+            showUnavailable();
+            return;
+          }
+          if (isRevalidate && (saving || dirty)) return;
+          savedKey = parsed.key;
+          if (!controlsMounted) {
+            mountControls(savedKey);
+          } else {
+            input.value = savedKey;
+            dirty = false;
+            syncButtons();
+          }
+        })
+        .catch(function () {
+          if (row.isConnected === false) return;
+          showUnavailable();
+        });
+    }
+
+    _hubcapRefreshFn = function () { return fetchHubcapKey(true); };
+    fetchHubcapKey(false);
   }

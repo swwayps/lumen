@@ -568,7 +568,7 @@
     body.appendChild(acctRow);
 
     var list = document.createElement("div");
-    list.textContent = S.appsLoading;
+    list.appendChild(cloudLoadingEl(S.appsLoading));
     body.appendChild(list);
 
     var allApps = [];          // local apps (per Steam account)
@@ -648,7 +648,8 @@
       // section's loading state until then so the user sees one complete,
       // stable list instead of one local card followed by a remote-list jump.
       if (!cloudAppsResolved(currentAccount, remoteSets)) {
-        list.textContent = S.appsLoading;
+        list.textContent = "";
+        list.appendChild(cloudLoadingEl(S.appsLoading));
         return;
       }
       var resolved = true;
@@ -792,6 +793,18 @@
       });
   }
 
+  function cloudLoadingEl(label) {
+    if (typeof lumenLoadingState === "function") return lumenLoadingState(label);
+    var box = document.createElement("div");
+    box.className = "lumen-loading-state";
+    var sp = document.createElement("span");
+    sp.className = "lumen-spin";
+    var tx = document.createElement("span");
+    tx.textContent = label || "Loading\u2026";
+    box.appendChild(sp); box.appendChild(tx);
+    return box;
+  }
+
   function cloudShowError(body, msg) {
     body.textContent = "";
     var err = document.createElement("div");
@@ -872,6 +885,8 @@
   }
 
   function renderCloud(body) {
-    body.textContent = "Loading\u2026";
+    var S = cloudStrings();
+    body.textContent = "";
+    body.appendChild(cloudLoadingEl(S.loading || "Loading\u2026"));
     return cloudReload(body);
   }

@@ -354,18 +354,29 @@ async function main() {
       setTimeout, clearTimeout,
     }, { filename: "about-pt-br.js" });
     ptWin.__aboutTest.renderAbout(ptBody);
-    // Before GetAboutVersions resolves, selector starts in single-only (no Beta flash).
+    // Before GetAboutVersions resolves (uncached), selector must render a
+    // loading state (spinner + .is-loading), NEVER a fake Stable-only state.
     const preSel = byClass(ptBody, "lumen-channel").filter((el) => !el.classList.contains("single"))[0];
-    if (!preSel || !preSel.classList.contains("single-only")) {
-      throw new Error("Channel selector must start in single-only state to prevent Beta flash");
+    if (!preSel || !preSel.classList.contains("is-loading") || preSel.classList.contains("single-only")) {
+      throw new Error("Uncached channel selector must start in loading state, not single-only");
+    }
+    if (byClass(preSel, "lumen-spin").length !== 1) {
+      throw new Error("Uncached channel selector must render a loading spinner");
+    }
+    if (ptBody.textContent.includes("No momento, só existe o canal Stable. :)")) {
+      throw new Error("Uncached About tab must not flash Stable-only copy before RPC resolves");
+    }
+    if (byClass(ptBody, "lumen-skel").length === 0) {
+      throw new Error("Uncached About version rows must show skeleton placeholders while loading");
     }
     await tick(); await tick();
     const sel = byClass(ptBody, "lumen-channel").filter((el) => !el.classList.contains("single"))[0];
     const opts = buttons(sel);
-    if (!sel.classList.contains("single-only")
+    if (sel.classList.contains("is-loading")
+        || !sel.classList.contains("single-only")
         || opts[1].style.display !== "none"
         || !opts[0].disabled || !opts[1].disabled) {
-      throw new Error("Stable-only selector must set .single-only, hide Beta, and disable buttons");
+      throw new Error("Stable-only selector must clear .is-loading, set .single-only, hide Beta, and disable buttons");
     }
     if (!ptBody.textContent.includes("No momento, só existe o canal Stable. :)")) {
       throw new Error("Stable-only selector must display exact pt-BR copy");
@@ -375,6 +386,93 @@ async function main() {
     await tick();
     if (ptCalls.some((c) => c.fn === "SetAboutChannel")) {
       throw new Error("Stable-only selector must not invoke SetAboutChannel on click");
+    }
+  }
+
+  // Feature 4: Uncached Stable+Beta loading -> resolved -> warm-cache instant render
+  // AND uncached RPC failure -> error/retry state (never false Stable-only).
+  {
+    let pendingResolve = null;
+    let pendingReject = null;
+    let fetchCount = 0;
+    const doc4 = {
+      body: new El("body"), documentElement: new El("html"),
+      createElement: (tag) => new El(tag),
+    };
+    const win4 = {
+      __call(fn) {
+        if (fn === "GetAboutVersions") {
+          fetchCount += 1;
+          return new Promise((resolve, reject) => {
+            pendingResolve = resolve;
+            pendingReject = reject;
+          });
+        }
+        return Promise.resolve(JSON.stringify({ success: true }));
+      },
+    };
+    const src4 = [
+      "(function(){",
+      "var I18N = " + JSON.stringify(I18N) + ";",
+      "function pickLang(){return 'en';}",
+      "function log(){}",
+      "function showConfirm(){}",
+      "function call(fn,args){return window.__call(fn,args||{});}",
+      fragment,
+      "window.__aboutTest={renderAbout:renderAbout};",
+      "})();",
+    ].join("\n");
+    vm.runInNewContext(src4, {
+      window: win4, document: doc4, console, Promise, JSON,
+      setTimeout, clearTimeout,
+    }, { filename: "about-loading-cache.js" });
+
+    // 1) Uncached initial load fails -> error/retry state, NOT Stable-only.
+    const errBody = new El("div");
+    win4.__aboutTest.renderAbout(errBody);
+    const errSel = byClass(errBody, "lumen-channel").filter((el) => !el.classList.contains("single"))[0];
+    if (!errSel || !errSel.classList.contains("is-loading")) {
+      throw new Error("Deferred uncached About tab must start in loading state");
+    }
+    pendingReject(new Error("network offline"));
+    await tick(); await tick();
+    if (!errSel.classList.contains("is-error")
+        || errSel.classList.contains("single-only")
+        || errBody.textContent.includes("For now, only the Stable channel")) {
+      throw new Error("Failed uncached GetAboutVersions must show error/retry state, not Stable-only");
+    }
+    const retryBtn = byClass(errSel, "lumen-channel-retry")[0];
+    if (!retryBtn) throw new Error("Failed uncached channel selector must offer a Retry button");
+
+    // 2) Clicking Retry re-enters loading and resolves cleanly to Stable+Beta.
+    retryBtn.click();
+    if (!errSel.classList.contains("is-loading") || errSel.classList.contains("is-error")) {
+      throw new Error("Clicking Retry must re-enter loading state");
+    }
+    pendingResolve(JSON.stringify({
+      success: true,
+      betaAvailable: true,
+      channel: "beta",
+      components: componentsFor("beta"),
+    }));
+    await tick(); await tick();
+    if (errSel.classList.contains("is-loading")
+        || errSel.classList.contains("single-only")
+        || errSel.getAttribute("data-channel") !== "beta") {
+      throw new Error("Resolved About tab must transition cleanly to Stable+Beta");
+    }
+
+    // 3) Warm cache: re-rendering into a fresh panel renders immediately with zero flicker.
+    const cachedBody = new El("div");
+    win4.__aboutTest.renderAbout(cachedBody);
+    const cachedSel = byClass(cachedBody, "lumen-channel").filter((el) => !el.classList.contains("single"))[0];
+    if (!cachedSel || cachedSel.classList.contains("is-loading")
+        || cachedSel.getAttribute("data-channel") !== "beta"
+        || byClass(cachedBody, "lumen-spin").length !== 0) {
+      throw new Error("Warm-cached About tab must render immediately without flashing a spinner");
+    }
+    if (fetchCount < 3) {
+      throw new Error("Warm-cached About tab should still revalidate in the background");
     }
   }
 

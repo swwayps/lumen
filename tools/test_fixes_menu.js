@@ -270,5 +270,173 @@ if (typeof normalizeCatalogueTag !== "function" || typeof displayFixTitle !== "f
 eq("official card: content starts at the top instead of floating in empty space",
   SOURCE.includes("min-height:266px;padding:22px 20px;justify-content:flex-start;"), true);
 
+// ── adaptive theme inheritance (without ever opening Lumen Settings) ────────
+{
+  class InlineStyle {
+    constructor() { this.values = {}; }
+    setProperty(name, value) { this.values[name] = String(value); }
+    removeProperty(name) { delete this.values[name]; }
+    getPropertyValue(name) { return this.values[name] || ""; }
+  }
+  const elementsById = new Map();
+  const headChildren = [];
+  const headObservers = [];
+  function makeEl(tag) {
+    const classes = new Set();
+    const el = {
+      tagName: String(tag || "div").toUpperCase(),
+      nodeType: 1,
+      id: "",
+      dataset: {},
+      style: new InlineStyle(),
+      children: [],
+      textContent: "",
+      innerHTML: "",
+      classList: {
+        add(...names) { names.forEach((n) => classes.add(n)); },
+        remove(...names) { names.forEach((n) => classes.delete(n)); },
+        contains(n) { return classes.has(n); },
+      },
+      setAttribute() {},
+      getAttribute(name) { return name === "data-lumen-theme-asset" ? (el.dataset.lumenThemeAsset || null) : null; },
+      addEventListener() {},
+      appendChild(child) {
+        child.parentNode = el;
+        el.children.push(child);
+        if (child.id) elementsById.set(child.id, child);
+        return child;
+      },
+      insertBefore(child) {
+        return el.appendChild(child);
+      },
+      replaceChild(next) {
+        return el.appendChild(next);
+      },
+      get firstChild() { return el.children[0] || null; },
+      get lastChild() { return el.children[el.children.length - 1] || { textContent: "" }; },
+      remove() {
+        if (el.id) elementsById.delete(el.id);
+      },
+      querySelector() { return null; },
+      querySelectorAll() { return []; },
+    };
+    return el;
+  }
+  const root = makeEl("html");
+  const head = makeEl("head");
+  const origHeadAppend = head.appendChild.bind(head);
+  head.appendChild = (child) => {
+    headChildren.push(child);
+    return origHeadAppend(child);
+  };
+  const body = makeEl("body");
+  const heroImg = { src: "https://steamloopback.host/assets/322330/abc/library_hero.jpg" };
+  const themeWin = {
+    __lumenThemeApplied: "custom-dark",
+    __lumenThemePaletteSeed: {
+      theme: "custom-dark",
+      revision: "rev-1",
+      colors: [
+        { name: "background", value: "#12151c" },
+        { name: "panel", value: "#1c222d" },
+        { name: "text", value: "#eef2f6" },
+        { name: "accent", value: "#ff6b35" },
+      ],
+    },
+    innerWidth: 1280,
+    innerHeight: 720,
+  };
+  const themeDoc = {
+    documentElement: root,
+    head,
+    body,
+    getElementById: (id) => elementsById.get(id) || null,
+    createElement: makeEl,
+    querySelector: (sel) => (sel.includes("library_hero") ? heroImg : null),
+    querySelectorAll: (sel) => (sel === "img" ? [heroImg] : []),
+    addEventListener() {},
+    removeEventListener() {},
+  };
+  const themeCtx = {
+    window: themeWin,
+    document: themeDoc,
+    location: { hostname: "steamloopback.host" },
+    navigator: { language: "en-US" },
+    console: { log() {} },
+    setTimeout: () => 0,
+    clearTimeout: () => {},
+    setInterval: () => 0,
+    getComputedStyle(el) {
+      if (el === root) {
+        return { getPropertyValue: (name) => root.style.getPropertyValue(name) };
+      }
+      return { backgroundColor: "rgba(0,0,0,0)", color: "rgba(0,0,0,0)", getPropertyValue: () => "" };
+    },
+    MutationObserver: class {
+      constructor(cb) { this.cb = cb; }
+      observe(target) { if (target === head) headObservers.push(this.cb); }
+      disconnect() {}
+    },
+  };
+  vm.createContext(themeCtx);
+  vm.runInContext(SOURCE, themeCtx, { filename: "lumen_menu.js" });
+
+  // Open Fixes Menu directly without ever opening Lumen Settings (openOverlay).
+  themeWin.__lumenOpenFixesMenu();
+  const fxStyle = elementsById.get("lumen-fixes-styles");
+  const fxCss = fxStyle ? fxStyle.textContent : "";
+
+  eq("fixes theme: stylesheet injected on Fixes Menu open", !!fxCss, true);
+  eq("fixes theme: window uses --lumen-theme-panel and --lumen-theme-border",
+    fxCss.includes("background:var(--lumen-theme-panel,#23262d)")
+      && fxCss.includes("border:1px solid var(--lumen-theme-border"), true);
+  eq("fixes theme: tiles and hover states consume adaptive surface/accent/danger tokens",
+    fxCss.includes("background:var(--lumen-theme-side,rgba(255,255,255,.04))")
+      && fxCss.includes("background:var(--lumen-theme-raised,rgba(255,255,255,.07))")
+      && fxCss.includes("border-color:var(--lumen-theme-accent,#1a9fff)")
+      && fxCss.includes("border-color:var(--lumen-theme-danger,#ec5c5c)"), true);
+  eq("fixes theme: buttons, badges, inputs and status copy consume adaptive tokens",
+    fxCss.includes("color:var(--lumen-theme-accent-text,#fff)")
+      && fxCss.includes("color:var(--lumen-theme-warn,#f3ca62)")
+      && fxCss.includes("color:var(--lumen-theme-success,#9bdc7c)")
+      && fxCss.includes("background:var(--lumen-theme-bg,#1a1d23)"), true);
+  eq("fixes theme: no un-themed static dark panel/input/menu hex backgrounds remain",
+    !/(?:background:#23262d|background:#20242b|background:#2b3038|background:#1a1d23|color:#dcdedf)/.test(fxCss), true);
+  eq("fixes theme: palette syncs before Lumen Settings is ever opened",
+    root.style.getPropertyValue("--lumen-theme-panel") === "rgb(28,34,45)"
+      && root.style.getPropertyValue("--lumen-theme-accent") === "rgb(255,107,53)", true);
+  eq("fixes theme: semantic status tokens are populated on :root",
+    !!root.style.getPropertyValue("--lumen-theme-danger")
+      && !!root.style.getPropertyValue("--lumen-theme-warn")
+      && !!root.style.getPropertyValue("--lumen-theme-success"), true);
+
+  // Switch dynamically to a light Steam theme and trigger head theme-asset mutation.
+  themeWin.__lumenThemeApplied = "custom-light";
+  themeWin.__lumenThemePaletteSeed = {
+    theme: "custom-light",
+    revision: "rev-2",
+    colors: [
+      { name: "background", value: "#fafafa" },
+      { name: "panel", value: "#eeeeee" },
+      { name: "text", value: "#202020" },
+      { name: "accent", value: "#2563eb" },
+    ],
+  };
+  const themeLink = makeEl("link");
+  themeLink.id = "lumen-theme-custom-light-css-0";
+  themeLink.dataset.lumenThemeAsset = "css:theme.css";
+  headObservers.forEach((cb) => cb([{ addedNodes: [themeLink], removedNodes: [] }]));
+  const lightPanel = root.style.getPropertyValue("--lumen-theme-panel");
+  const lightText = root.style.getPropertyValue("--lumen-theme-text");
+  eq("fixes theme: dynamically refreshes palette when active Steam theme changes to light",
+    lightPanel === "rgb(238,238,238)" && lightText === "rgb(32,32,32)", true);
+
+  // Disable custom themes -> adaptive tokens clear cleanly to default Steam fallbacks.
+  themeWin.__lumenThemeApplied = "";
+  themeWin.__lumenFixesSyncTheme();
+  eq("fixes theme: disabling custom theme clears all --lumen-theme-* tokens",
+    !Object.keys(root.style.values).some((k) => k.startsWith("--lumen-theme-")), true);
+}
+
 if (failures) { console.error("\n" + failures + " failed"); process.exit(1); }
 console.log("\nall ok");

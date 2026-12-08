@@ -2,6 +2,8 @@
 // LM-FRAGMENT source fragment of lumen_menu, assembled in order into ONE IIFE
 // LM-FRAGMENT by boot.lua (read_menu_js). Not a standalone module. See 01-core.js.
 
+  var _slsConfigCache = null;
+
   function openOverlay() {
     if (document.getElementById(OVERLAY_ID)) return;
     injectStyles();
@@ -118,6 +120,7 @@
         .then(function (res) {
           var cfg = JSON.parse(res);
           if (!cfg || !cfg.success) throw new Error((cfg && cfg.error) || "reset failed");
+          _slsConfigCache = cfg;
           renderConfig(slsBody, cfg);
         })
         .catch(function (e) {
@@ -296,11 +299,41 @@
     }
 
     function loadSlsConfig() {
-      slsBody.textContent = "Loading\u2026";
+      if (_slsConfigCache) {
+        var cachedSnap = JSON.stringify(_slsConfigCache.values || {});
+        renderConfig(slsBody, _slsConfigCache);
+        preloadRemainingTabs();
+        return call("GetSlsConfig", {})
+          .then(function (res) {
+            var config = JSON.parse(res);
+            if (!config || !config.success) return _slsConfigCache;
+            _slsConfigCache = config;
+            if (JSON.stringify(config.values || {}) !== cachedSnap) {
+              renderConfig(slsBody, config);
+            }
+            return config;
+          })
+          .catch(function () { return _slsConfigCache; });
+      }
+      slsBody.textContent = "";
+      var slsLoading = typeof lumenLoadingState === "function"
+        ? lumenLoadingState(S0.loading || "Loading\u2026")
+        : (function () {
+            var box = document.createElement("div");
+            box.className = "lumen-loading-state";
+            var sp = document.createElement("span");
+            sp.className = "lumen-spin";
+            var tx = document.createElement("span");
+            tx.textContent = S0.loading || "Loading\u2026";
+            box.appendChild(sp); box.appendChild(tx);
+            return box;
+          })();
+      slsBody.appendChild(slsLoading);
       return call("GetSlsConfig", {})
         .then(function (res) {
           var config = JSON.parse(res);
           if (!config || !config.success) throw new Error((config && config.error) || "load failed");
+          _slsConfigCache = config;
           renderConfig(slsBody, config);
           // The lightweight default panel is usable before background work is
           // queued. All remaining panels then warm once and retain their DOM.
@@ -365,6 +398,7 @@
       // background so a game added meanwhile (LuaTools, the Fixes menu) appears
       // without the user having to reopen the overlay.
       if (which === "gu" && warm) revalidateGameUpdates();
+      if (which === "sls" && warm && typeof revalidateHubcapKey === "function") revalidateHubcapKey();
       accountBack.style.display = which === "account" ? "inline-flex" : "none";
       if (which === "gu") {
         h.textContent = "";
@@ -439,7 +473,15 @@
     selectTab(requestedTab === "account" && accountBody ? "account"
       : (returnTab === "themes" ? "themes" : "sls"));
     if (accountEntry) {
-      call("GetLuaToolsAuthStatus", {}).then(luaToolsParse).then(updateAccountEntry).catch(function () {});
+      if (typeof _luaToolsAuthStatusCache !== "undefined" && _luaToolsAuthStatusCache) {
+        updateAccountEntry(_luaToolsAuthStatusCache);
+      }
+      call("GetLuaToolsAuthStatus", {}).then(luaToolsParse).then(function (status) {
+        if (status && status.success && typeof _luaToolsAuthStatusCache !== "undefined") {
+          _luaToolsAuthStatusCache = status;
+        }
+        updateAccountEntry(status);
+      }).catch(function () {});
     }
 
     var onKey = function (e) {

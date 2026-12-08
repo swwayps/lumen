@@ -444,6 +444,100 @@ do
     "preserved control socket cannot re-inject the old theme into the new context")
 end
 
+-- Regression: boot.lua must NOT inject THEME_CLEANUP_JS when switching between
+-- two custom themes (which would strip the new theme's synchronous popup_hook
+-- styles and cause a flash to default / half-applied state), and must clear
+-- duplicate CDP reload hooks when native preloading is active.
+do
+  local file = assert(io.open("lua/boot.lua", "r"))
+  local source = file:read("*a"); file:close()
+  assert_true(source:find("if clean_previous and not runtime then", 1, true),
+    "unconditional THEME_CLEANUP_JS runs only when disabling themes, not during A -> B switches")
+  assert_true(source:find("if preloaded and runtime.assets then", 1, true)
+      and source:find("runtime.assets.shared_reload_guard_js = nil", 1, true)
+      and source:find("runtime.assets.shared_reload_theme_js = nil", 1, true),
+    "native preload suppresses duplicate CDP SharedJSContext reload hooks")
+end
+
+-- Regression: rapid A -> B -> C consecutive switches increment theme_generation,
+-- coalesce superseded pending channels, remove existing doc_script_ids, and
+-- immediately revoke any late-arriving Page.addScriptToEvaluateOnNewDocument
+-- identifier from a superseded switch.
+do
+  local json = require("json")
+  local wsframe = require("wsframe")
+  local ch_a = {{ all=true, compose=true, assets={ shared_reload_guard_js="/* guard A */", shared_reload_theme_js="/* theme A */" } }}
+  local ch_b = {{ all=true, compose=true, assets={ shared_reload_guard_js="/* guard B */", shared_reload_theme_js="/* theme B */" } }}
+  local ch_c = {{ all=true, compose=true, assets={ shared_reload_guard_js="/* guard C */", shared_reload_theme_js="/* theme C */" } }}
+  local state = injector.new({ channels=ch_a, registry={} })
+
+  local sent_cmds = {}
+  local incoming_frames = {}
+  local fake_sock = {
+    settimeout = function() end,
+    send = function(_, frame)
+      local text = wsframe.decode_frame(frame)
+      if text then sent_cmds[#sent_cmds + 1] = json.decode(text) end
+      return #frame
+    end,
+    receive = function()
+      if #incoming_frames == 0 then return nil, "timeout" end
+      return table.remove(incoming_frames, 1)
+    end,
+    close = function() end,
+  }
+  local shared_conn = injector._new_conn(
+    { title="SharedJSContext", url="https://steamloopback.host/index.html", webSocketDebuggerUrl="ws://shared" },
+    { js={"old"} }, {}, state, false, false, false)
+  shared_conn.sock = fake_sock
+  shared_conn.session = cdp.new_session()
+  shared_conn.doc_script_ids = { "ident-A" }
+  state.conns["ws://shared"] = shared_conn
+
+  -- Switch 1 (A -> B): commits generation 1, removes ident-A, queues guard B + theme B
+  local g1 = state:queue_channels(ch_b)
+  assert_true(g1 == 1, "first queued switch gets generation 1")
+  assert_true(state:commit_pending_channels(), "A -> B commits")
+  assert_true(state.active_theme_generation == 1, "active generation advances to 1")
+  local pending_b_ids = {}
+  for cmd_id in pairs(shared_conn.pending_doc_script_ids) do
+    pending_b_ids[#pending_b_ids + 1] = cmd_id
+  end
+  assert_true(#pending_b_ids == 2, "guard B and theme B script registrations are in flight")
+
+  -- Switch 2 (B -> C) arrives BEFORE B's addScriptToEvaluateOnNewDocument replies return!
+  local g2 = state:queue_channels(ch_c)
+  assert_true(g2 == 2, "second queued switch gets generation 2")
+  assert_true(state:commit_pending_channels(), "B -> C commits")
+  assert_true(state.active_theme_generation == 2, "active generation advances to 2")
+  for _, cmd_id in ipairs(pending_b_ids) do
+    assert_true(shared_conn.stale_doc_script_ids[cmd_id] == true,
+      "in-flight script registration from B is marked stale when C commits")
+  end
+
+  -- Now simulate the late CDP reply for B's first script arriving during C!
+  local stale_cmd_id = pending_b_ids[1]
+  incoming_frames[#incoming_frames + 1] = wsframe.encode_text(json.encode({
+    id = stale_cmd_id,
+    result = { identifier = "late-ident-B" },
+  }), false)
+  assert_true(shared_conn:drain(), "drain processes late reply cleanly")
+
+  local revoked_late_b = false
+  for _, cmd in ipairs(sent_cmds) do
+    if cmd.method == "Page.removeScriptToEvaluateOnNewDocument"
+        and cmd.params and cmd.params.identifier == "late-ident-B" then
+      revoked_late_b = true
+    end
+  end
+  assert_true(revoked_late_b,
+    "late-arriving script identifier from superseded theme B is immediately revoked")
+  for _, ident in ipairs(shared_conn.doc_script_ids) do
+    assert_true(ident ~= "late-ident-B",
+      "superseded theme B identifier is never retained in doc_script_ids")
+  end
+end
+
 -- select_targets(targetsList, wantedTitles, wantedOrigins, wantedUrlFragments)
 -- is the pure matcher the injector uses to decide which CEF targets receive
 -- the assets.
