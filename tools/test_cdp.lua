@@ -275,4 +275,60 @@ do
     "compose propagates document-start theme bootstraps")
 end
 
+-- 17. Composing a custom theme channel (Steam-WebKit + webkit_early_js) onto a
+-- Store app channel preserves luatools.js, lumen_menu.js, polyfill, and CSS.
+do
+  local vp = function() return "body{}", "text/css" end
+  local store_assets = {
+    polyfill = true,
+    css = { "/* luatools.css */" },
+    js = { "/* luatools.js */", "/* lumen_menu.js */" },
+  }
+  local targets = {
+    {
+      title = "Team Fortress 2 on Steam",
+      type = "page",
+      url = "https://store.steampowered.com/app/440/Team_Fortress_2/",
+      webSocketDebuggerUrl = "ws://localhost:8080/devtools/page/store-app",
+    },
+  }
+  local routed = cdp.route_targets(targets, {
+    {
+      origins = { { host = "store.steampowered.com" }, { host = "steamcommunity.com" } },
+      remote = true,
+      browser = true,
+      assets = store_assets,
+    },
+    {
+      all = true,
+      compose = true,
+      assets = {
+        polyfill = nil,
+        css = {},
+        js = { "/* theme_bootstrap */" },
+        webkit_early_js = "/* webkit_early_js */",
+        virtual_provider = vp,
+        bypass_csp = true,
+      },
+    },
+  })
+  assert_true(#routed == 1, "store app page routed once")
+  assert_true(routed[1].remote == true and routed[1].browser == true,
+    "store channel remote/browser flags preserved")
+  assert_true(routed[1].assets.polyfill == true,
+    "polyfill flag preserved when theme channel has polyfill=nil")
+  assert_true(#routed[1].assets.css == 1 and routed[1].assets.css[1] == "/* luatools.css */",
+    "base Store CSS preserved")
+  assert_true(#routed[1].assets.js == 3
+      and routed[1].assets.js[1] == "/* luatools.js */"
+      and routed[1].assets.js[2] == "/* lumen_menu.js */"
+      and routed[1].assets.js[3] == "/* theme_bootstrap */",
+    "luatools.js and lumen_menu.js are preserved in order before theme bootstrap")
+  assert_true(routed[1].assets.webkit_early_js == "/* webkit_early_js */"
+      and routed[1].assets.virtual_provider == vp
+      and routed[1].assets.bypass_csp == true,
+    "theme WebKit early bootstrap, virtual_provider, and bypass_csp compose cleanly")
+  assert_true(#store_assets.js == 2, "base store_assets table is not mutated")
+end
+
 print("test_cdp: ALL PASS")

@@ -158,6 +158,21 @@ do
       and runtime.assets.webkit_early_js:find("webkit-only-marker", 1, true)
       and runtime.assets.webkit_early_js:find("steamloopback.host", 1, true),
     "remote Store/Community pages receive an inline document-start WebKit CSS bootstrap")
+  for _, bundle in ipairs({ runtime.assets.js[1], runtime.assets.webkit_early_js }) do
+    assert(bundle:find("lumen-luatools-icon-compat", 1, true),
+      "compat style id is emitted in both full and early WebKit bootstraps")
+    assert(bundle:find(".apphub_OtherSiteInfo:has(.luatools-button,.luatools-restart-button,.luatools-remove-button,.luatools-fixes-button,.luatools-proton-btn)", 1, true),
+      "compat CSS protects .apphub_OtherSiteInfo when it holds LuaTools Store buttons")
+    assert(bundle:find(".luatools-header-button", 1, true)
+        and bundle:find(">span", 1, true)
+        and bundle:find("visibility:visible!important", 1, true)
+        and bundle:find("opacity:1!important", 1, true)
+        and bundle:find("position:relative!important", 1, true)
+        and bundle:find("z-index:21!important", 1, true),
+      "compat CSS enforces theme-agnostic visibility, opacity, positioning, and z-index for LuaTools buttons and span children")
+    assert(not bundle:find("SpaceTheme", 1, true),
+      "LuaTools Store compat CSS never hardcodes a specific theme name")
+  end
   assert(runtime.popup_hook:find('name==="SP Desktop_uid0"||href.indexOf("browserType=4")>=0', 1, true),
     "main shell matches ^Steam$ immediately after RestartJSContext even before document.title is set")
   assert(runtime.popup_hook:find("querySelector", 1, true)

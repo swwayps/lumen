@@ -33,6 +33,35 @@ local MIME = {
 -- route immediately before steamwebhelper starts.
 local POPUP_ASSET_PREFIX = "https://steamloopback.host/lumen-theme-assets/"
 
+-- Theme-agnostic compatibility rules injected AFTER all theme stylesheets so
+-- custom themes neither break LuaTools' Font Awesome glyphs (when themes remap
+-- Steam icon fonts) nor hide/collapse/cover LuaTools Store page action buttons
+-- inside .apphub_OtherSiteInfo.
+local LUATOOLS_COMPAT_CSS =
+  '[class*="luatools-"] .fa-solid,[class*="luatools-"] .fa-solid:before{' ..
+  'font-family:"Font Awesome 6 Free"!important;font-weight:900!important;}' ..
+  '[class*="luatools-"] .fa-brands,[class*="luatools-"] .fa-brands:before{' ..
+  'font-family:"Font Awesome 6 Brands"!important;font-weight:400!important;}' ..
+  'html body .apphub_OtherSiteInfo.apphub_OtherSiteInfo:has(.luatools-button,.luatools-restart-button,.luatools-remove-button,.luatools-fixes-button,.luatools-proton-btn){' ..
+  'display:flex!important;flex-wrap:wrap!important;align-items:center!important;gap:4px!important;' ..
+  'visibility:visible!important;opacity:1!important;position:relative!important;z-index:20!important;overflow:visible!important;}' ..
+  'html body .apphub_OtherSiteInfo.apphub_OtherSiteInfo .luatools-button.luatools-button,' ..
+  'html body .apphub_OtherSiteInfo.apphub_OtherSiteInfo .luatools-restart-button.luatools-restart-button,' ..
+  'html body .apphub_OtherSiteInfo.apphub_OtherSiteInfo .luatools-remove-button.luatools-remove-button,' ..
+  'html body .apphub_OtherSiteInfo.apphub_OtherSiteInfo .luatools-fixes-button.luatools-fixes-button,' ..
+  'html body .apphub_OtherSiteInfo.apphub_OtherSiteInfo .luatools-proton-btn.luatools-proton-btn,' ..
+  'html body .luatools-header-button.luatools-header-button{' ..
+  'display:inline-flex!important;align-items:center!important;visibility:visible!important;opacity:1!important;' ..
+  'position:relative!important;z-index:21!important;pointer-events:auto!important;}' ..
+  'html body .apphub_OtherSiteInfo.apphub_OtherSiteInfo .luatools-button.luatools-button>span,' ..
+  'html body .apphub_OtherSiteInfo.apphub_OtherSiteInfo .luatools-restart-button.luatools-restart-button>span,' ..
+  'html body .apphub_OtherSiteInfo.apphub_OtherSiteInfo .luatools-remove-button.luatools-remove-button>span,' ..
+  'html body .apphub_OtherSiteInfo.apphub_OtherSiteInfo .luatools-fixes-button.luatools-fixes-button>span,' ..
+  'html body .apphub_OtherSiteInfo.apphub_OtherSiteInfo .luatools-proton-btn.luatools-proton-btn>span,' ..
+  'html body .luatools-header-button.luatools-header-button>span{' ..
+  'display:inline-flex!important;align-items:center!important;visibility:visible!important;opacity:1!important;' ..
+  'position:relative!important;z-index:21!important;}'
+
 local function mime(path)
   local ext = (path:match("%.([^.]+)$") or ""):lower()
   return MIME[ext] or (ext == "css" and "text/css; charset=utf-8")
@@ -355,17 +384,12 @@ function engine.build(config, root)
         if(assetKey){s.dataset.lumenThemeAsset=assetKey;seenAssets[assetKey]=true;}(document.head||document.documentElement).appendChild(s);
       }
     });
-    // Themes commonly replace Steam's icon fonts with Fluent glyphs. Keep that
-    // replacement out of LuaTools overlays, whose fa-* codepoints belong to
-    // Font Awesome and otherwise render as missing-glyph boxes.
+    // Keep LuaTools icon glyphs and Store page action buttons visible above
+    // theme stylesheets regardless of which custom theme is active.
     if(!document.getElementById("lumen-luatools-icon-compat")){
       var compat=document.createElement("style");
       compat.id="lumen-luatools-icon-compat";
-      compat.textContent=
-        '[class*="luatools-"] .fa-solid,[class*="luatools-"] .fa-solid:before{'+
-        'font-family:"Font Awesome 6 Free"!important;font-weight:900!important;}'+
-        '[class*="luatools-"] .fa-brands,[class*="luatools-"] .fa-brands:before{'+
-        'font-family:"Font Awesome 6 Brands"!important;font-weight:400!important;}';
+      compat.textContent=]] .. json.encode(LUATOOLS_COMPAT_CSS) .. [[;
       (document.head||document.documentElement).appendChild(compat);
     }
     window.__lumenThemeApplied=P.native;
@@ -479,6 +503,12 @@ function engine.build(config, root)
           if(key){s.dataset.lumenThemeAsset=key;seen[key]=true;}
           root.appendChild(s);
         });
+        var oldCompat=document.getElementById("lumen-luatools-icon-compat");
+        if(oldCompat)oldCompat.remove();
+        var compat=document.createElement("style");
+        compat.id="lumen-luatools-icon-compat";
+        compat.textContent=]] .. json.encode(LUATOOLS_COMPAT_CSS) .. [[;
+        root.appendChild(compat);
         return true;
       }
       if(!inject()){
