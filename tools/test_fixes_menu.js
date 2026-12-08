@@ -226,6 +226,10 @@ eq("fallback apply uses a locale-independent receipt kind",
 const unfixBody = (FIXES_SOURCE.match(/function fxUnfix\([\s\S]*?\n  }/) || [""])[0];
 eq("Unfix never starts a full Steam validation",
   unfixBody.includes("__lumenValidateApp"), false);
+eq("dead unauthenticated OnlineFix RPC is not invoked by Fixes Menu",
+  FIXES_SOURCE.includes("ResolveOnlineFix"), false);
+eq("local Spacewar Simulation RPC remains available in Fixes Menu",
+  FIXES_SOURCE.includes("ApplySpaceFix"), true);
 
 // ── Lumen Settings authenticated Fixes catalogue ────────────────────────────
 if (typeof catalogueFilter !== "function") {
@@ -438,5 +442,255 @@ eq("official card: content starts at the top instead of floating in empty space"
     !Object.keys(root.style.values).some((k) => k.startsWith("--lumen-theme-")), true);
 }
 
-if (failures) { console.error("\n" + failures + " failed"); process.exit(1); }
-console.log("\nall ok");
+// ── live Fixes Menu DOM + RPC behavior (signed in, signed out, legacy unfix) ──
+async function runFixesMenuRenderTests() {
+  function createHarness(rpcHandler) {
+    const elementsById = new Map();
+    const rpcCalls = [];
+    let accountOpened = 0;
+
+    function walk(node, pred, out) {
+      if (!node || !node.children) return out;
+      for (const ch of node.children) {
+        if (pred(ch)) out.push(ch);
+        walk(ch, pred, out);
+      }
+      return out;
+    }
+
+    function makeEl(tag) {
+      const classes = new Set();
+      const listeners = {};
+      const attrs = {};
+      let rawHtml = "";
+      const el = {
+        tagName: String(tag || "div").toUpperCase(),
+        nodeType: 1,
+        id: "",
+        dataset: {},
+        style: {
+          setProperty() {},
+          removeProperty() {},
+          getPropertyValue() { return ""; },
+        },
+        children: [],
+        textContent: "",
+        get innerHTML() { return rawHtml; },
+        set innerHTML(v) {
+          rawHtml = String(v || "");
+          el.children = [];
+          for (const m of rawHtml.matchAll(/id="([^"]+)"/g)) {
+            const stub = makeEl("div");
+            stub.id = m[1];
+            el.appendChild(stub);
+          }
+        },
+        parentNode: null,
+        get className() { return [...classes].join(" "); },
+        set className(v) {
+          classes.clear();
+          String(v || "").split(/\s+/).filter(Boolean).forEach((n) => classes.add(n));
+        },
+        classList: {
+          add(...names) { names.forEach((n) => classes.add(n)); },
+          remove(...names) { names.forEach((n) => classes.delete(n)); },
+          contains(n) { return classes.has(n); },
+        },
+        setAttribute(k, v) { attrs[k] = String(v); },
+        getAttribute(k) { return k in attrs ? attrs[k] : null; },
+        addEventListener(ev, fn) {
+          if (!listeners[ev]) listeners[ev] = [];
+          listeners[ev].push(fn);
+        },
+        click() {
+          const ev = { target: el, preventDefault() {}, stopPropagation() {} };
+          (listeners.click || []).forEach((fn) => fn(ev));
+        },
+        appendChild(child) {
+          child.parentNode = el;
+          el.children.push(child);
+          if (child.id) elementsById.set(child.id, child);
+          return child;
+        },
+        insertBefore(child, ref) {
+          child.parentNode = el;
+          const idx = ref ? el.children.indexOf(ref) : -1;
+          if (idx >= 0) el.children.splice(idx, 0, child);
+          else el.children.push(child);
+          if (child.id) elementsById.set(child.id, child);
+          return child;
+        },
+        replaceChild(next, prev) {
+          next.parentNode = el;
+          const idx = el.children.indexOf(prev);
+          if (idx >= 0) el.children.splice(idx, 1, next);
+          else el.children.push(next);
+          if (prev && prev.id) elementsById.delete(prev.id);
+          if (next.id) elementsById.set(next.id, next);
+          return prev;
+        },
+        get firstChild() { return el.children[0] || null; },
+        get lastChild() { return el.children[el.children.length - 1] || { textContent: "" }; },
+        remove() {
+          if (el.id) elementsById.delete(el.id);
+          if (el.parentNode) {
+            const idx = el.parentNode.children.indexOf(el);
+            if (idx >= 0) el.parentNode.children.splice(idx, 1);
+            el.parentNode = null;
+          }
+        },
+        querySelector(sel) {
+          return el.querySelectorAll(sel)[0] || null;
+        },
+        querySelectorAll(sel) {
+          if (sel.startsWith(".")) {
+            const cls = sel.slice(1);
+            return walk(el, (n) => n.classList.contains(cls), []);
+          }
+          if (sel.startsWith("#")) {
+            const id = sel.slice(1);
+            return walk(el, (n) => n.id === id, []);
+          }
+          const tagU = sel.toUpperCase();
+          return walk(el, (n) => n.tagName === tagU, []);
+        },
+      };
+      return el;
+    }
+
+    const root = makeEl("html");
+    const head = makeEl("head");
+    const body = makeEl("body");
+    const heroImg = { src: "https://steamloopback.host/assets/322330/abc/library_hero.jpg" };
+    const hWin = {
+      innerWidth: 1280,
+      innerHeight: 720,
+      __lumenOpenLuaToolsAccount() { accountOpened += 1; },
+      Millennium: {
+        callServerMethod(_plugin, fn, args) {
+          rpcCalls.push({ fn, args });
+          return Promise.resolve(JSON.stringify(rpcHandler(fn, args) || { success: true }));
+        },
+      },
+    };
+    const hDoc = {
+      documentElement: root,
+      head,
+      body,
+      getElementById: (id) => elementsById.get(id) || null,
+      createElement: makeEl,
+      querySelector: (sel) => (sel.includes("library_hero") ? heroImg : null),
+      querySelectorAll: (sel) => (sel === "img" ? [heroImg] : []),
+      addEventListener() {},
+      removeEventListener() {},
+    };
+    const hCtx = {
+      window: hWin,
+      document: hDoc,
+      location: { hostname: "steamloopback.host" },
+      navigator: { language: "en-US" },
+      console: { log() {} },
+      setTimeout: () => 0,
+      clearTimeout: () => {},
+      setInterval: () => 0,
+      getComputedStyle: () => ({ backgroundColor: "rgba(0,0,0,0)", color: "rgba(0,0,0,0)", getPropertyValue: () => "" }),
+      MutationObserver: class { observe() {} disconnect() {} },
+    };
+    vm.createContext(hCtx);
+    vm.runInContext(SOURCE, hCtx, { filename: "lumen_menu.js" });
+    hWin.__lumenOpenLuaToolsAccount = () => { accountOpened += 1; };
+    return {
+      open: () => hWin.__lumenOpenFixesMenu(),
+      body,
+      rpcCalls,
+      getAccountOpened: () => accountOpened,
+      tiles: () => body.querySelectorAll(".lumen-fx-tile"),
+      tileLabels: () => body.querySelectorAll(".lumen-fx-tile").map((t) => {
+        const tl = t.querySelector(".tl");
+        return tl ? tl.textContent : "";
+      }),
+    };
+  }
+
+  const flush = () => new Promise((r) => setImmediate(r));
+
+  // 1) Signed in: LuaTools Fixes + Spacewar Simulation + Unfix, no ResolveOnlineFix.
+  const signedIn = createHarness((fn) => {
+    if (fn === "LumenFixesContext") {
+      return { success: true, isInstalled: true, installPath: "/games/DST", gameName: "DST", runsUnderProton: true };
+    }
+    if (fn === "CheckForFixes") {
+      return {
+        success: true,
+        luaToolsFixes: {
+          authConfigured: true,
+          recommended: { id: "fix-1", category: "online_fix" },
+          fixes: [{ id: "fix-1", category: "online_fix", title: "Online Fix v2", hasFix: true }],
+        },
+      };
+    }
+    if (fn === "StartLuaToolsFix") return { success: true };
+    return { success: true };
+  });
+  signedIn.open();
+  await flush();
+  eq("signed-in menu: renders LuaTools Fixes, Spacewar Simulation, and Unfix (no no-auth Online Fix)",
+    signedIn.tileLabels().join("|"), "LuaTools Fixes|Spacewar Simulation|Unfix");
+  eq("signed-in menu: never calls ResolveOnlineFix",
+    signedIn.rpcCalls.some((c) => c.fn === "ResolveOnlineFix"), false);
+  signedIn.tiles()[0].click();
+  await flush();
+  eq("signed-in menu: clicking LuaTools Fixes invokes StartLuaToolsFix",
+    signedIn.rpcCalls.some((c) => c.fn === "StartLuaToolsFix" && c.args.fixId === "fix-1"), true);
+
+  // 2) Signed out (with empty fixes + legacy online_fix_fallback receipt installed):
+  //    clean login prompt + Spacewar Simulation + Unfix still works for legacy receipt cleanup.
+  const signedOut = createHarness((fn) => {
+    if (fn === "LumenFixesContext") {
+      return { success: true, isInstalled: true, installPath: "/games/DST", gameName: "DST", runsUnderProton: true };
+    }
+    if (fn === "CheckForFixes") {
+      return {
+        success: true,
+        fallbackOnlineApplied: true,
+        luaToolsFixes: { authConfigured: false, fixes: [] },
+      };
+    }
+    if (fn === "UnFixGame") return { success: true };
+    return { success: true };
+  });
+  signedOut.open();
+  await flush();
+  eq("signed-out menu: renders LuaTools Fixes, Spacewar Simulation, and Unfix (no no-auth Online Fix)",
+    signedOut.tileLabels().join("|"), "LuaTools Fixes|Spacewar Simulation|Unfix");
+  eq("signed-out menu: never calls ResolveOnlineFix",
+    signedOut.rpcCalls.some((c) => c.fn === "ResolveOnlineFix"), false);
+  const officialTile = signedOut.tiles()[0];
+  const badge = officialTile.querySelector(".lumen-fx-badge");
+  eq("signed-out menu: LuaTools Fixes shows Needs auth badge and stays clickable",
+    !officialTile.classList.contains("off") && !!badge && badge.lastChild.textContent === "Needs auth", true);
+
+  // Click Unfix while signed out with legacy online_fix_fallback receipt -> confirm -> UnFixGame.
+  signedOut.tiles()[2].click();
+  const confirmBtns = signedOut.body.querySelectorAll(".lumen-mbtn");
+  eq("signed-out legacy unfix: confirmation modal opens", confirmBtns.length, 2);
+  confirmBtns[1].click();
+  await flush();
+  eq("signed-out legacy unfix: confirming calls UnFixGame with installPath",
+    signedOut.rpcCalls.some((c) => c.fn === "UnFixGame" && c.args.appid === 322330 && c.args.installPath === "/games/DST"), true);
+
+  // Reopen signed-out menu and click LuaTools Fixes -> opens account login.
+  signedOut.open();
+  await flush();
+  signedOut.tiles()[0].click();
+  eq("signed-out menu: clicking LuaTools Fixes opens lua.tools account login",
+    signedOut.getAccountOpened(), 1);
+}
+
+runFixesMenuRenderTests().then(() => {
+  if (failures) { console.error("\n" + failures + " failed"); process.exit(1); }
+  console.log("\nall ok");
+}).catch((err) => {
+  console.error(err);
+  process.exit(1);
+});

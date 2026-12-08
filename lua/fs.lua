@@ -49,11 +49,20 @@ function fs.absolute(path)
 end
 
 function fs.create_directories(path)
+  if type(path) ~= "string" or path == "" then
+    return false, "invalid path"
+  end
   local accum = (path:sub(1, 1) == "/") and "" or "."
   for seg in path:gmatch("[^/]+") do
     accum = accum .. "/" .. seg
-    if lfs.attributes(accum, "mode") == nil then
-      lfs.mkdir(accum)
+    local mode = lfs.attributes(accum, "mode")
+    if mode == nil then
+      local ok, err = lfs.mkdir(accum)
+      if not ok and lfs.attributes(accum, "mode") ~= "directory" then
+        return false, err
+      end
+    elseif mode ~= "directory" then
+      return false, "not a directory: " .. accum
     end
   end
   return true

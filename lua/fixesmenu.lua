@@ -2,7 +2,7 @@
 --
 -- The menu (menu/10-fixes-menu.js) lives next to the gear button on a game's
 -- library page and reuses the LuaTools fix RPCs already in the shared dispatch
--- registry (CheckForFixes, ResolveOnlineFix, ApplySpaceFix, ApplyGameFix,
+-- registry (CheckForFixes, StartLuaToolsFix, ApplySpaceFix, ApplyGameFix,
 -- GetApplyFixStatus, UnFixGame, OpenGameFolder, OpenExternalUrl). This module
 -- adds the ONE thing those don't cover for the library context: a single
 -- round-trip "context" call returning the game's install path, installed

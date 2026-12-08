@@ -359,7 +359,7 @@
       ".lumen-fx-body.centred{display:flex;flex-direction:column;justify-content:center;}",
       ".lumen-fx-sub{color:var(--lumen-theme-muted,#8f98a0);font-size:12px;line-height:1.4;margin:0 2px 14px;}",
       ".lumen-fx-grid{display:grid;grid-template-columns:minmax(0,2fr) minmax(150px,1fr);",
-      "grid-template-rows:repeat(3,minmax(82px,1fr));gap:10px;align-items:stretch;}",
+      "grid-template-rows:minmax(82px,1fr);gap:10px;align-items:stretch;}",
       ".lumen-fx-tile{position:relative;display:flex;flex-direction:column;gap:8px;padding:15px 14px;",
       "border-radius:4px;cursor:pointer;background:var(--lumen-theme-side,rgba(255,255,255,.04));",
       "border:1px solid var(--lumen-theme-border,rgba(255,255,255,.08));transition:background .12s,border-color .12s;}",
@@ -367,7 +367,7 @@
       ".lumen-fx-tile .tl{font-size:14px;font-weight:700;color:var(--lumen-theme-text,#fff);}",
       ".lumen-fx-tile .ds{font-size:11.5px;line-height:1.36;color:var(--lumen-theme-muted,#8f98a0);}",
       ".lumen-fx-tile .ds.warn{color:var(--lumen-theme-warn,#e0b341);}",
-      ".lumen-fx-tile.featured{grid-column:1;grid-row:1/4;min-height:266px;padding:22px 20px;justify-content:flex-start;}",
+      ".lumen-fx-tile.featured{grid-column:1;grid-row:1;min-height:266px;padding:22px 20px;justify-content:flex-start;}",
       ".lumen-fx-tile.featured .ic{width:44px;height:44px;margin-bottom:4px;}",
       ".lumen-lt-logo-mono,.lumen-lt-logo-brand{transition:opacity .16s ease-out;}",
       ".lumen-lt-logo-brand{opacity:0;}",
@@ -1053,24 +1053,26 @@
     };
     var drawOfficialTile = function () {
       var candidate = selectedFix();
-      var needsAuth = !!candidate && official.authConfigured !== true;
+      var needsAuth = official.authConfigured === false
+        || (!!candidate && official.authConfigured !== true);
       var preparationBlocked = !!candidate && candidate.requiresPreparation === true;
       var nativeBlocked = !!candidate && candidate.hasFix === true && isNative;
-      var off = !installed || !candidate || preparationBlocked || nativeBlocked;
+      var off = !installed || (!candidate && !needsAuth)
+        || (!needsAuth && (preparationBlocked || nativeBlocked));
       var applied = !!candidate && candidate.applied === true;
-      var desc = !candidate ? S.crackNone
+      var desc = !candidate ? (needsAuth ? S.luaToolsDesc : S.crackNone)
         : (nativeBlocked ? S.nativeWarnShort
           : (preparationBlocked ? S.preparationRequired
             : (candidate.description || S.crackDesc)));
       var tile = fxTile(S.luaToolsLabel,
-        (nativeBlocked || preparationBlocked) ? desc : (candidate ? S.luaToolsDesc : desc), {
-        iconKey: fixesOfficialIconKey(), off: off, warn: nativeBlocked,
+        (!needsAuth && (nativeBlocked || preparationBlocked)) ? desc
+          : ((candidate || needsAuth) ? S.luaToolsDesc : desc), {
+        iconKey: fixesOfficialIconKey(), off: off, warn: !needsAuth && nativeBlocked,
         auth: needsAuth, applied: applied, featured: true,
         badge: applied ? S.appliedBadge : (off ? S.unavailable
           : (needsAuth ? S.authRequiredBadge : null)),
         badgeIcon: needsAuth && !applied ? "key" : null,
       }, function () {
-        if (!candidate) { fxAlert(S.crackNone); return; }
         if (needsAuth) {
           fxClose();
           if (typeof window.__lumenOpenLuaToolsAccount === "function") {
@@ -1078,6 +1080,7 @@
           }
           return;
         }
+        if (!candidate) { fxAlert(S.crackNone); return; }
         if (preparationBlocked) { fxAlert(S.preparationRequired); return; }
         var apply = function () {
           fxApplyLuaTools(appid, candidate.id, candidate.title || S.crackLabel, ctx, win);
@@ -1130,45 +1133,6 @@
       }
     }
     drawOfficialTile();
-
-    // The unauthenticated mirror remains available as a clearly secondary
-    // fallback. It never replaces or outranks the official category selection.
-    var fallbackOnline = fxTile(S.fallbackOnlineLabel, S.fallbackOnlineDesc,
-      { iconKey: "globe", off: true, applied: appliedStates.fallbackOnline,
-        badge: appliedStates.fallbackOnline ? S.appliedBadge
-          : (installed ? S.checkingBadge : S.unavailable) },
-      function () {});
-    grid.appendChild(fallbackOnline);
-    var replaceFallbackOnline = function (next) {
-      if (fallbackOnline.parentNode) fallbackOnline.parentNode.replaceChild(next, fallbackOnline);
-      fallbackOnline = next;
-    };
-    if (installed) {
-      call("ResolveOnlineFix", { appid: appid, gameName: gameName || "", contentScriptQuery: "" })
-        .then(fxParse).then(function (result) {
-          if (result && result.success && result.found && result.url) {
-            replaceFallbackOnline(fxTile(S.fallbackOnlineLabel,
-              isNative ? S.nativeWarnShort : S.fallbackOnlineDesc,
-              { iconKey: "globe", off: isNative, warn: isNative,
-                applied: appliedStates.fallbackOnline,
-                badge: appliedStates.fallbackOnline ? S.appliedBadge
-                  : (isNative ? S.unavailable : null) }, function () {
-                protonGate(function () {
-                  fxApply(appid, result.url, S.fallbackOnlineLabel, ctx, win,
-                    FX_FALLBACK_RECEIPT_KIND);
-                });
-              }));
-          } else {
-            replaceFallbackOnline(fxTile(S.fallbackOnlineLabel, S.fallbackOnlineDesc,
-              { iconKey: "globe", off: true, applied: appliedStates.fallbackOnline,
-                badge: appliedStates.fallbackOnline ? S.appliedBadge : S.unavailable }, function () {}));
-          }
-        }).catch(function () {
-          replaceFallbackOnline(fxTile(S.fallbackOnlineLabel, S.fallbackOnlineDesc,
-            { iconKey: "globe", off: true, applied: appliedStates.fallbackOnline,
-              badge: appliedStates.fallbackOnline ? S.appliedBadge : S.unavailable }, function () {}));
-        });
-    }
 
     grid.appendChild(fxTile(S.aioLabel, S.aioDesc,
       { iconKey: "layers", off: !installed, applied: appliedStates.spacewar,
@@ -1254,10 +1218,6 @@
       else { fxAlert((p && p.error) ? String(p.error) : S.applyErr); }
     }).catch(function () { fxAlert(S.applyErr); });
   }
-
-  // Online Fix — resolve the .rar by game name on the mirror, then apply.
-  // (Availability is now resolved up-front in fxRenderMenu; kept applying via
-  // fxApply with the resolved URL.)
 
   // Crack / Online apply: start the background download, then poll status.
   function fxApply(appid, url, fixType, ctx, win, receiptKind) {
@@ -1383,7 +1343,11 @@
             // retry; nothing here is the user's to re-enter.
             if (msg) msg.textContent = st.error || S.authViewTitle;
             fxFooterRetry(win, function () {
-              fxApply(appid, url, fixType, ctx, win);
+              if (officialFixId && !url) {
+                fxApplyLuaTools(appid, officialFixId, fixType, ctx, win);
+              } else {
+                fxApply(appid, url, fixType, ctx, win);
+              }
             });
             return;
           }
