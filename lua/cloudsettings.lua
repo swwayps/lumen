@@ -1084,8 +1084,16 @@ function cloudsettings.remote_apps(config_path, account, local_appids, deps)
   local ok, cr = pcall(require, "cloudremote")
   if not ok then return json.encode({ success = false, error = "cloudremote unavailable" }) end
   if type(local_appids) ~= "table" then local_appids = {} end
-  local apps, err = cr.list_apps(provider, rt, acct, local_appids, deps)
-  if not apps then return json.encode({ success = false, error = tostring(err), provider = provider }) end
+  local apps, err, meta = cr.list_apps(provider, rt, acct, local_appids, deps)
+  if not apps then
+    local payload = { success = false, error = tostring(err), provider = provider }
+    if type(meta) == "table" then
+      payload.code = meta.code
+      payload.retry_after = meta.retry_after
+      payload.http_status = meta.status
+    end
+    return json.encode(payload)
+  end
   local appids = {}
   for _, app in ipairs(apps) do appids[#appids + 1] = app.appid end
   return json.encode({ success = true, appids = json.array(appids),
@@ -1124,9 +1132,15 @@ function cloudsettings.remote_appids(config_path, account, deps)
   end
   local ok, cr = pcall(require, "cloudremote")
   if not ok then return json.encode({ success = false, error = "cloudremote unavailable" }) end
-  local appids, err = cr.list_appids(provider, rt, acct, deps)
+  local appids, err, meta = cr.list_appids(provider, rt, acct, deps)
   if not appids then
-    return json.encode({ success = false, error = tostring(err), provider = provider })
+    local payload = { success = false, error = tostring(err), provider = provider }
+    if type(meta) == "table" then
+      payload.code = meta.code
+      payload.retry_after = meta.retry_after
+      payload.http_status = meta.status
+    end
+    return json.encode(payload)
   end
   return json.encode({ success = true, appids = json.array(appids), provider = provider })
 end

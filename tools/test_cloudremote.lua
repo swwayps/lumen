@@ -249,13 +249,19 @@ end
 
 -- ── HTTP/rate-limit errors propagate instead of looking like an empty cloud ─
 do
+  local rl_body = '{"error":{"code":403,"message":"Quota exceeded","errors":[{"reason":"rateLimitExceeded"}],"details":[{"metadata":{"window_start_time":"1700000000"}}]}}'
+  local meta_direct = cr.parse_rate_limit("gdrive", 403, rl_body, 1700000040)
+  ok(meta_direct and meta_direct.code == "rate_limited", "gdrive 403 rateLimitExceeded detected")
+  eq(meta_direct.retry_after, 21, "gdrive retry_after derived from window_start_time")
+
   local fake = {
     post = function() return { status = 200, body = '{"access_token":"ATOK","expires_in":3599}' } end,
-    get = function() return { status = 403, body = '{"error":{"code":403,"message":"Rate Limit Exceeded"}}' } end,
+    get = function() return { status = 403, body = rl_body } end,
   }
-  local apps, err = cr.list_apps("gdrive", "RTgd", 1052518393, {}, { http = fake })
+  local apps, err, meta = cr.list_apps("gdrive", "RTgd", 1052518393, {}, { http = fake })
   eq(apps, nil, "gdrive HTTP 403 returns nil apps instead of empty list")
   ok(err and err:find("403", 1, true), "gdrive HTTP 403 error surfaces status")
+  ok(meta and meta.code == "rate_limited" and meta.status == 403, "gdrive HTTP 403 returns rate_limited metadata")
 end
 
 do
@@ -272,9 +278,10 @@ do
     post = function() return { status = 200, body = '{"access_token":"OD","expires_in":3599}' } end,
     get = function() return { status = 429, body = '{"error":"throttled"}' } end,
   }
-  local apps, err = cr.list_apps("onedrive", "RTod", 720044628, {}, { http = fake })
+  local apps, err, meta = cr.list_apps("onedrive", "RTod", 720044628, {}, { http = fake })
   eq(apps, nil, "onedrive HTTP 429 returns nil apps instead of empty list")
   ok(err and err:find("429", 1, true), "onedrive HTTP 429 error surfaces status")
+  ok(meta and meta.code == "rate_limited" and meta.status == 429, "onedrive HTTP 429 returns rate_limited metadata")
 end
 
 print("test_cloudremote: ALL PASS")

@@ -551,9 +551,36 @@
     var remoteSets = {};       // account id -> { appid: {appid,files,size} }
     var remoteErrors = {};
     var remotePending = {};
+    var remoteRetryTimer = null;
     var currentAccount = null; // selected account id (null = show all)
     var provider = status && status.provider || "local";
     var remoteEnabled = provider !== "local" && status && status.authenticated === true;
+
+    function providerDisplayName(id) {
+      if (id === "gdrive") return "Google Drive";
+      if (id === "onedrive") return "OneDrive";
+      if (id === "r2") return "Cloudflare R2";
+      if (id === "s3") return "S3";
+      return String(id || "Cloud");
+    }
+
+    function clearRemoteRetryTimer() {
+      if (remoteRetryTimer) { clearTimeout(remoteRetryTimer); remoteRetryTimer = null; }
+    }
+
+    function formatRemoteError(errObj) {
+      if (!errObj) return "";
+      if (typeof errObj === "string") return S.appsRemoteFail + errObj;
+      if (errObj.rateLimited) {
+        var rem = Math.max(0, Math.ceil((errObj.retryAt - Date.now()) / 1000));
+        var tpl = rem > 0 ? S.appsRemoteRateLimit : S.appsRemoteRetrying;
+        return tpl
+          .replace("{provider}", errObj.providerName || providerDisplayName(provider))
+          .replace("{seconds}", String(rem))
+          .replace("{status}", String(errObj.status || 429));
+      }
+      return S.appsRemoteFail + (errObj.message || "remote list failed");
+    }
 
     // Build the merged view for the current account: local apps annotated with
     // whether they also exist remotely, plus remote-only games as extra cards.
@@ -564,12 +591,30 @@
     }
 
     function draw() {
+      clearRemoteRetryTimer();
       var q = (search.value || "").trim().toLowerCase();
       if (currentAccount != null && remoteErrors[currentAccount]) {
+        var errObj = remoteErrors[currentAccount];
         list.textContent = "";
         var remoteErr = document.createElement("div"); remoteErr.className = "lumen-err";
-        remoteErr.textContent = S.appsRemoteFail + remoteErrors[currentAccount];
-        list.appendChild(remoteErr); return;
+        remoteErr.textContent = formatRemoteError(errObj);
+        list.appendChild(remoteErr);
+        if (errObj && errObj.rateLimited && list.isConnected !== false) {
+          var acctForRetry = currentAccount;
+          var rem = Math.max(0, Math.ceil((errObj.retryAt - Date.now()) / 1000));
+          if (rem > 0) {
+            remoteRetryTimer = setTimeout(function () {
+              if (list.isConnected === false || currentAccount !== acctForRetry) return;
+              draw();
+            }, 1000);
+          } else if (!remotePending[acctForRetry]) {
+            remoteRetryTimer = setTimeout(function () {
+              if (list.isConnected === false || currentAccount !== acctForRetry) return;
+              ensureRemote(acctForRetry, true);
+            }, 250);
+          }
+        }
+        return;
       }
       // Remote state for the selected account is "resolved" once its fetch has
       // completed (remoteSets[account] set, even to an empty set). Keep the
@@ -623,7 +668,16 @@
       })
         .then(function (res) {
           var r; try { r = JSON.parse(res); } catch (e) {}
-          if (!r || !r.success) throw new Error((r && r.error) || "remote list failed");
+          if (!r || !r.success) {
+            var err = new Error((r && r.error) || "remote list failed");
+            if (r && r.code === "rate_limited") {
+              err.rateLimited = true;
+              err.retryAfter = Number(r.retry_after) || 30;
+              err.httpStatus = Number(r.http_status) || 429;
+              err.providerName = providerDisplayName(r.provider || provider);
+            }
+            throw err;
+          }
           var records = [];
           if (Array.isArray(r.apps)) {
             records = r.apps;
@@ -644,7 +698,16 @@
         })
         .catch(function (error) {
           delete remoteSets[account];
-          remoteErrors[account] = error && error.message ? error.message : String(error);
+          if (error && error.rateLimited) {
+            remoteErrors[account] = {
+              rateLimited: true,
+              retryAt: Date.now() + (error.retryAfter || 30) * 1000,
+              status: error.httpStatus || 429,
+              providerName: error.providerName || providerDisplayName(provider),
+            };
+          } else {
+            remoteErrors[account] = error && error.message ? error.message : String(error);
+          }
           draw();
           return null;
         })
