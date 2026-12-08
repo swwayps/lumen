@@ -330,10 +330,30 @@ function injector.is_menu_shell_title(title)
 end
 
 local function menu_webview_url(url)
-  local host = tostring(url or ""):match("^https://([^/%?#]+)")
+  local host, path = tostring(url or ""):match("^https://([^/%?#]+)([^?#]*)")
   if not host then return false end
   host = host:lower()
+  -- Special Offers is an authenticated marketing popup without lumen_menu.js.
+  -- Exclude it just like anonymous_web_url so it never blocks overlay relays.
+  if host == "store.steampowered.com"
+      and (path == "/marketingmessages/list"
+        or path:find("/marketingmessages/list/", 1, true) == 1) then
+    return false
+  end
   return host == "store.steampowered.com" or host == "steamcommunity.com"
+end
+
+local function build_visible_webview_expr(expr)
+  local first_fn, second_fn = tostring(expr or ""):match(
+    "^window%.([%w_]+)&&window%.([%w_]+)%(")
+  if not first_fn or first_fn ~= second_fn then
+    return nil, "invalid menu expression"
+  end
+  return "(function(){"
+    .. "if(document.visibilityState!=='visible'||document.hidden===true)return'hidden';"
+    .. "var f=window[" .. json.encode(first_fn) .. "];"
+    .. "if(typeof f!=='function')return'unready';"
+    .. "try{" .. expr .. ";return'fired';}catch(e){return'error';}})()"
 end
 
 -- A Store/Community target can remain alive while hidden, so its URL alone is
@@ -349,17 +369,8 @@ function injector.fire_visible_webview(targets, port, expr, evaluate)
   if type(port) ~= "number" then return false, "unverified port" end
   if type(evaluate) ~= "function" then return false, "no evaluator" end
 
-  local first_fn, second_fn = tostring(expr or ""):match(
-    "^window%.([%w_]+)&&window%.([%w_]+)%(")
-  if not first_fn or first_fn ~= second_fn then
-    return false, "invalid menu expression"
-  end
-
-  local wrapped = "(function(){"
-    .. "if(document.visibilityState!=='visible'||document.hidden===true)return'hidden';"
-    .. "var f=window[" .. json.encode(first_fn) .. "];"
-    .. "if(typeof f!=='function')return'unready';"
-    .. "try{" .. expr .. ";return'fired';}catch(e){return'error';}})()"
+  local wrapped, wrap_err = build_visible_webview_expr(expr)
+  if not wrapped then return false, wrap_err end
   local uncertain
 
   for _, target in ipairs(targets or {}) do
@@ -1185,6 +1196,9 @@ function Conn:drain()
             self.manager.theme_reload_deadline = nil
           end
           self.injected = false
+          if self.browser_target and self.manager and self.ws_url then
+            self.manager:set_view_visibility(self.ws_url, false)
+          end
           self.deferred_after_id = nil
           self.deferred_sent = false
           if injector.connection_plan(self.early).reinject_immediately then
@@ -2310,7 +2324,11 @@ end
 -- document visibility and performs the call atomically. Hidden stale targets
 -- are ignored; only when all candidates are hidden do we use the shell.
 -- Shared by every menu modal so sibling relays cannot regress independently.
-function State:_fire_on_top(expr)
+function State:_fire_on_top(expr, deps)
+  deps = deps or {}
+  local get_targets = deps.list_targets or list_all_targets
+  local get_port = deps.get_port or verified_cef_port
+  local evaluate = deps.evaluate or cdpreq.evaluate
   local function fire(conn)
     if conn and conn.sock then
       send_cmd(conn.sock, conn.session, "Runtime.evaluate",
@@ -2320,27 +2338,47 @@ function State:_fire_on_top(expr)
     return false
   end
 
-  local targets, target_err = list_all_targets()
+  local targets, target_err = get_targets()
   if not targets then
     log("top-surface lookup failed: " .. tostring(target_err))
-    return false
+    return false, "lookup_failed"
   end
 
-  local port = verified_cef_port()
-  if not port then return false end
+  local port = get_port()
+  if not port then return false, "no_port" end
   local fired, uncertain = injector.fire_visible_webview(
-    targets, port, expr, cdpreq.evaluate)
+    targets, port, expr, evaluate)
   if fired then return true end
   if uncertain then
     log("top-surface relay deferred: " .. uncertain)
-    return false
+    return false, "uncertain"
   end
 
-  -- Every Store/Community target explicitly reported itself hidden: the
-  -- content is in the shell window itself.
+  -- Also verify any connected browser_target not covered by menu_webview_url
+  -- (e.g. Steam's data:text/html browser tracking view). Live atomic probing
+  -- prevents stale visible_views from hijacking clicks onto a hidden view.
+  local wrapped = build_visible_webview_expr(expr)
+  if wrapped then
+    for ws_url, conn in pairs(self.conns) do
+      if conn.sock and conn.browser_target and not menu_webview_url(conn.url) then
+        local ok, status = pcall(evaluate, port, conn.ws_url or ws_url, wrapped, 0.5)
+        if ok and status == "fired" then
+          self:set_view_visibility(conn.ws_url or ws_url, true)
+          return true
+        elseif ok and status == "hidden" then
+          self:set_view_visibility(conn.ws_url or ws_url, false)
+        end
+      end
+    end
+  end
+
+  -- Every Store/Community/browser target explicitly reported itself hidden:
+  -- the content is in the shell window itself.
   local shell_fired = false
   for _, conn in pairs(self.conns) do
-    if conn.sock and injector.is_menu_shell_title(conn.title) then
+    local u = conn.url or ""
+    if conn.sock and (injector.is_menu_shell_title(conn.title)
+        or u:find("browserType=4", 1, true)) then
       shell_fired = fire(conn) or shell_fired
     end
   end
@@ -2348,9 +2386,11 @@ function State:_fire_on_top(expr)
 end
 
 function State:broadcast_overlay(open)
+  local expr = open
+    and "window.__lumenOpenOverlay&&window.__lumenOpenOverlay()"
+    or "window.__lumenCloseOverlay&&window.__lumenCloseOverlay()"
   if not open then
     -- Close goes to EVERY context so nothing is left open behind a hidden view.
-    local expr = "window.__lumenCloseOverlay&&window.__lumenCloseOverlay()"
     for _, conn in pairs(self.conns) do
       if conn and conn.sock then
         send_cmd(conn.sock, conn.session, "Runtime.evaluate",
@@ -2359,13 +2399,16 @@ function State:broadcast_overlay(open)
     end
     return
   end
+  local fired, reason = self:_fire_on_top(expr)
+  if fired or reason == "uncertain" then return end
+  -- Fallback when live target lookup is temporarily unavailable: only trust
+  -- browser targets that have actually injected the menu bundle.
   local opened = false
   for ws_url, visible in pairs(self.visible_views) do
     local conn = visible and self.conns[ws_url] or nil
-    if conn and conn.sock then
+    if conn and conn.sock and conn.browser_target and conn.injected then
       send_cmd(conn.sock, conn.session, "Runtime.evaluate",
-        {expression="window.__lumenOpenOverlay&&window.__lumenOpenOverlay()",
-         returnByValue=true})
+        { expression = expr, returnByValue = true })
       opened = true
     end
   end

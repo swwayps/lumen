@@ -313,11 +313,11 @@ local function read_menu_js(shell_target, browser_target, theme_key)
   return prefix .. table.concat(parts, "\n")
 end
 
--- build_menu_assets() -> assets for the visible Steam shell: polyfill +
--- lumen_menu.js (the full-moon button + settings overlay).
-local function build_menu_assets(shell_target, theme_key)
+-- build_menu_assets() -> assets for the visible Steam shell (or data: browser
+-- tracking target): polyfill + lumen_menu.js (menubar button + overlay).
+local function build_menu_assets(shell_target, theme_key, browser_target)
   local js = {}
-  local menu_js = read_menu_js(shell_target, false, theme_key)
+  local menu_js = read_menu_js(shell_target, browser_target == true, theme_key)
   if menu_js then js[#js + 1] = menu_js end
   return { polyfill = true, css = {}, js = js }
 end
@@ -387,9 +387,11 @@ local function build_channels(theme_config, clean_previous)
   local out = {
     -- Special Offers is an authenticated marketing popup, not a normal Store
     -- webview: parental-only unlock, matched by secure exact origin + path.
+    -- It does not load lumen_menu.js and must NOT be marked browser=true, or
+    -- its visibility probe would hijack overlay opens into a no-op.
     { origins = { { host = "store.steampowered.com",
                     path_prefix = "/marketingmessages/list" } },
-      remote = true, browser = true, assets = offers_assets },
+      remote = true, assets = offers_assets },
     -- Store/community web views: LuaTools webkit frontend + menu + theme layer.
     -- Secure exact-host origin matching (never a substring of a hostile URL).
     { origins = { { host = "store.steampowered.com" },
@@ -397,9 +399,10 @@ local function build_channels(theme_config, clean_previous)
       remote = true, browser = true, assets = webview_assets },
     -- Steam's browser view is exposed by recent clients as a data: tracking
     -- target even while it renders Store/Community. It needs the lightweight
-    -- menu bundle so the overlay can render above that composited view.
+    -- menu bundle (with browser_target=true so visibilitychange reports when
+    -- Steam hides it) so the overlay can render above that composited view.
     { title_patterns = { "^data:text/html" }, browser = true,
-      assets = build_menu_assets(false, theme_key) },
+      assets = build_menu_assets(false, theme_key, true) },
     -- Title can be empty for the first seconds after RestartJSContext. The
     -- stable browserType=4 flag identifies the main client shell before React
     -- assigns the "Steam" title, preventing a theme-only connection from

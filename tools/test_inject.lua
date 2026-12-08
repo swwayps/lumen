@@ -827,6 +827,130 @@ do
   local injector_src = assert(io.open("lua/injector.lua", "r")):read("*a")
   assert_true(injector_src:find('if self.assets and self.assets.virtual_provider%s+and url:find%("%^https://lumen%%%-theme%%.local/"%)'),
     "virtual_provider only intercepts lumen-theme.local URLs so anonymous_web requests are never hijacked with 404")
+
+  -- Regression: clicking the Lumen menubar button must never be swallowed by
+  -- (a) the Special Offers popup (/marketingmessages/list, which has no menu
+  -- bundle) or (b) a stale visible_views entry on a hidden data:text/html
+  -- tracking target.
+  local boot_src = assert(io.open("lua/boot.lua", "r")):read("*a")
+  local offers_block = boot_src:match('path_prefix = "/marketingmessages/list"[^}]*}[^}]*}')
+  assert_true(offers_block and not offers_block:find("browser = true", 1, true),
+    "Special Offers channel is not marked browser=true so it cannot hijack overlay opens")
+  assert_true(boot_src:find('build_menu_assets(false, theme_key, true)', 1, true),
+    "data:text/html browser tracking channel enables __lumenBrowserTarget visibility reporting")
+
+  local offers_probed = false
+  local offers_fired, offers_reason = injector.fire_visible_webview({
+    {
+      title = "Special Offers",
+      url = "https://store.steampowered.com/marketingmessages/list/?include_seen=1",
+      webSocketDebuggerUrl = "ws://localhost:8080/devtools/page/offers",
+    },
+  }, 8080, "window.__lumenOpenOverlay&&window.__lumenOpenOverlay()", function()
+    offers_probed = true
+    return "unready"
+  end)
+  assert_true(not offers_probed and not offers_fired and offers_reason == nil,
+    "Special Offers popup is excluded from visible-webview probing and does not fail closed")
+
+  local function fake_sock()
+    local sent = {}
+    return {
+      sent = sent,
+      settimeout = function() end,
+      send = function(_, data) sent[#sent + 1] = data; return #data end,
+    }
+  end
+
+  -- Stale visible_views on a hidden data:text/html target must be healed by
+  -- live probing in _fire_on_top and fall back to the Steam shell (including
+  -- browserType=4 before React assigns the "Steam" title).
+  do
+    local s = injector.new({ channels = {}, registry = {} })
+    local data_ws = "ws://localhost:8080/devtools/page/data-track"
+    local shell_ws = "ws://localhost:8080/devtools/page/shell"
+    local data_sock, shell_sock = fake_sock(), fake_sock()
+    s.conns[data_ws] = {
+      ws_url = data_ws, title = "data:text/html,<body></body>",
+      url = "data:text/html,%3Cbody%3E%3C%2Fbody%3E",
+      browser_target = true, injected = true,
+      sock = data_sock, session = cdp.new_session(),
+    }
+    s.conns[shell_ws] = {
+      ws_url = shell_ws, title = "",
+      url = "about:blank?browserType=4",
+      browser_target = false, injected = true,
+      sock = shell_sock, session = cdp.new_session(),
+    }
+    s:set_view_visibility(data_ws, true)
+    local ok = s:_fire_on_top("window.__lumenOpenOverlay&&window.__lumenOpenOverlay()", {
+      list_targets = function() return {} end,
+      get_port = function() return 8080 end,
+      evaluate = function(_, ws)
+        if ws == data_ws then return "hidden" end
+        return "hidden"
+      end,
+    })
+    assert_true(ok == true and s.visible_views[data_ws] == nil
+        and #shell_sock.sent == 1 and #data_sock.sent == 0,
+      "hidden data:text/html with stale visible_views heals to hidden and opens on browserType=4 shell")
+  end
+
+  -- When data:text/html is genuinely visible and ready, _fire_on_top opens
+  -- there and does not open a duplicate behind it on the shell.
+  do
+    local s = injector.new({ channels = {}, registry = {} })
+    local data_ws = "ws://localhost:8080/devtools/page/data-vis"
+    local shell_ws = "ws://localhost:8080/devtools/page/shell2"
+    local data_sock, shell_sock = fake_sock(), fake_sock()
+    s.conns[data_ws] = {
+      ws_url = data_ws, title = "data:text/html,<body></body>",
+      url = "data:text/html,%3Cbody%3E%3C%2Fbody%3E",
+      browser_target = true, injected = true,
+      sock = data_sock, session = cdp.new_session(),
+    }
+    s.conns[shell_ws] = {
+      ws_url = shell_ws, title = "Steam", url = "about:blank?browserType=4",
+      browser_target = false, injected = true,
+      sock = shell_sock, session = cdp.new_session(),
+    }
+    local ok = s:_fire_on_top("window.__lumenOpenOverlay&&window.__lumenOpenOverlay()", {
+      list_targets = function() return {} end,
+      get_port = function() return 8080 end,
+      evaluate = function(_, ws)
+        if ws == data_ws then return "fired" end
+        return "hidden"
+      end,
+    })
+    assert_true(ok == true and s.visible_views[data_ws] == true and #shell_sock.sent == 0,
+      "visible ready data:text/html handles overlay open without falling through to shell")
+  end
+
+  -- Fallback path in broadcast_overlay(true) when _fire_on_top cannot reach
+  -- /json: uninjected browser targets must not swallow the open and block the
+  -- shell fallback.
+  do
+    local s = injector.new({ channels = {}, registry = {} })
+    local unready_ws = "ws://localhost:8080/devtools/page/unready"
+    local shell_ws = "ws://localhost:8080/devtools/page/shell3"
+    local unready_sock, shell_sock = fake_sock(), fake_sock()
+    s.conns[unready_ws] = {
+      ws_url = unready_ws, title = "Welcome to Steam",
+      url = "https://store.steampowered.com/",
+      browser_target = true, injected = false,
+      sock = unready_sock, session = cdp.new_session(),
+    }
+    s.conns[shell_ws] = {
+      ws_url = shell_ws, title = "Steam", url = "about:blank?browserType=4",
+      browser_target = false, injected = true,
+      sock = shell_sock, session = cdp.new_session(),
+    }
+    s:set_view_visibility(unready_ws, true)
+    s._fire_on_top = function() return false, "lookup_failed" end
+    s:broadcast_overlay(true)
+    assert_true(#unready_sock.sent == 0 and #shell_sock.sent == 1,
+      "uninjected browser conn in visible_views does not swallow overlay open")
+  end
 end
 
 print("test_inject: ALL PASS")
