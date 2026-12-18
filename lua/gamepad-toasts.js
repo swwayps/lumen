@@ -176,6 +176,11 @@
     return user;
   }
 
+  function matchesNotificationController(src) {
+    return src.indexOf('controller:"notification",method:') !== -1
+      || src.indexOf('controller:`notification`,method:') !== -1;
+  }
+
   function findValveRenderer() {
     var chunks = window.webpackChunksteamui;
     if (!chunks || typeof chunks.push !== "function") return null;
@@ -185,7 +190,7 @@
 
     var ids = Object.keys(requireFn.m).filter(function (id) {
       try {
-        return String(requireFn.m[id]).indexOf('controller:"notification",method:') !== -1;
+        return matchesNotificationController(String(requireFn.m[id]));
       } catch (e) { return false; }
     });
     for (var i = 0; i < ids.length; i++) {
@@ -199,7 +204,7 @@
           var value;
           try { value = root[key]; } catch (e) { continue; }
           if (typeof value === "function" &&
-              String(value).indexOf('controller:"notification",method:') !== -1) {
+              matchesNotificationController(String(value))) {
             return value;
           }
         }
@@ -251,24 +256,73 @@
     return true;
   }
 
+  var LUMEN_ICON_DATA_URL =
+    "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E" +
+    "%3Ccircle cx='32' cy='32' r='30' fill='%231a9fff'/%3E" +
+    "%3Cpath d='M38 16a16 16 0 1 0 0 32 13 13 0 1 1 0-32z' fill='%23ffffff'/%3E%3C/svg%3E";
+
+  function addToTray(item, tray) {
+    tray.unshift({ eType: item.eType, notifications: [item], lumen: true });
+  }
+
   function sendOwn(event) {
     var store = window.NotificationStore;
-    if (!store || typeof store.ProcessNotification !== "function" || !installOwnRenderer()) {
+    if (!store || typeof store.ProcessNotification !== "function") {
       return false;
     }
-    var notification = {
-      nNotificationID: store.m_nNextTestNotificationID++,
+    if (installOwnRenderer()) {
+      var notification = {
+        nNotificationID: store.m_nNextTestNotificationID++,
+        bNewIndicator: true,
+        rtCreated: Date.now(),
+        eType: 31,
+        eSource: 1,
+        nToastDurationMS: event.timeout_ms,
+        data: event,
+        lumen: true
+      };
+      store.ProcessNotification({
+        showToast: true,
+        sound: 6,
+        playSound: true,
+        eFeature: 0,
+        toastDurationMS: event.timeout_ms,
+        bCritical: false,
+        fnTray: addToTray
+      }, notification, 0);
+      return true;
+    }
+    var webpackRenderer = findValveRenderer();
+    if (webpackRenderer && webpackRenderer.prototype && webpackRenderer.prototype.isReactComponent) {
+      return false;
+    }
+    // ES Module SteamUI (Dec 2026+) no longer exposes webpackChunksteamui or
+    // SP_REACT. Dispatch through Valve's built-in eType 5 toast renderer, which
+    // displays name(), description(), and image_url() directly without React hooks.
+    var id = store.m_nNextTestNotificationID++;
+    var nowSec = Math.floor(Date.now() / 1000);
+    var nativeNotification = {
+      nNotificationID: id,
       bNewIndicator: true,
-      rtCreated: Date.now(),
-      eType: 31,
+      rtCreated: nowSec,
+      eType: 5,
       eSource: 1,
       nToastDurationMS: event.timeout_ms,
-      data: event,
+      data: {
+        appid: function () { return 0; },
+        achievement_id: function () { return "lumen-" + id; },
+        name: function () { return event.title; },
+        description: function () { return event.body; },
+        image_url: function () { return LUMEN_ICON_DATA_URL; },
+        achieved: function () { return true; },
+        rtime_unlocked: function () { return nowSec; },
+        global_achieved_pct: function () { return 100; },
+        min_progress: function () { return undefined; },
+        current_progress: function () { return undefined; },
+        max_progress: function () { return undefined; }
+      },
       lumen: true
     };
-    function addToTray(item, tray) {
-      tray.unshift({ eType: item.eType, notifications: [item], lumen: true });
-    }
     store.ProcessNotification({
       showToast: true,
       sound: 6,
@@ -277,7 +331,7 @@
       toastDurationMS: event.timeout_ms,
       bCritical: false,
       fnTray: addToTray
-    }, notification, 0);
+    }, nativeNotification, 0);
     return true;
   }
 

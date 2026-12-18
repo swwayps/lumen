@@ -45,9 +45,10 @@ do
     "web-view channels are marked as remote content")
   -- Gamepad UI keeps only the store webview (origin-matched). The title-matched
   -- shell channel stays desktop-only: the menu has no menubar to anchor to.
-  assert_true(source:find('titles = { ["Steam"] = true }, urls = { "browserType=4" }', 1, true)
+  assert_true(source:find('titles = { ["Steam"] = true }, empty_title_urls = { "browserType=4" }', 1, true)
+      and source:find("desktop_only = true", 1, true)
       and source:find("build_menu_assets(true, theme_key)", 1, true),
-    "the menu bundle channel matches the desktop shell (Steam title / browserType=4)")
+    "the menu bundle channel matches only the desktop shell (Steam title / empty-title browserType=4)")
   assert_true(not source:find('["Steam Big Picture Mode"] = true', 1, true),
     "no channel routes the Big Picture surface to an asset bundle")
 end

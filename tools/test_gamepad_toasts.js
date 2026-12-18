@@ -85,4 +85,29 @@ function baseContext() {
     "standalone renderer contains the notification text");
 }
 
+// Bundler-free fallback (ES Module SteamUI Dec 2026+): neither webpackChunksteamui
+// nor SP_REACT exists, so dispatch through Valve's built-in eType 5 toast contract.
+{
+  const context = baseContext();
+  let delivered;
+  context.NotificationStore = {
+    m_nNextTestNotificationID: 20000,
+    ProcessNotification(info, event, operation) { delivered = { info, event, operation }; },
+  };
+  vm.runInNewContext(source, context);
+  check(context.__lumenGamepadToast({ title: "SLS ESM", body: "No webpack needed", timeout_ms: 8000 }),
+    "ESM fallback accepts a notification without webpackChunksteamui or SP_REACT");
+  check(delivered && delivered.event.lumen === true && delivered.event.eType === 5,
+    "ESM fallback submits native eType 5 Steam notification");
+  check(delivered.event.data.name() === "SLS ESM"
+      && delivered.event.data.description() === "No webpack needed"
+      && delivered.event.data.achieved() === true
+      && delivered.event.data.global_achieved_pct() === 100
+      && delivered.event.data.image_url().startsWith("data:image/svg+xml,"),
+    "ESM fallback supplies title, body, non-rare achieved state, and inline SVG icon");
+  check(delivered.info.showToast === true && delivered.info.sound === 6
+      && delivered.info.toastDurationMS === 8000,
+    "ESM fallback preserves toast presentation options");
+}
+
 console.log("ALL PASS");

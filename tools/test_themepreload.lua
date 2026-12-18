@@ -106,6 +106,20 @@ local clean_ok2, clean_changed2 = preload.sync(nil, root)
 assert(clean_ok2 and clean_changed2 == false,
   "disabled cleanup is idempotent and has zero persistent work")
 
+-- Dec 2026+ SteamUI uses ES module scripts with ?contenthash=... query strings.
+local hashed = '<!doctype html><html><head><title>SharedJSContext</title>' ..
+  '<script>globalThis.CLSTAMP="11347972";</script>' ..
+  '<script type="module" src="/library.js?contenthash=U-QAYmgs"></script></head><body></body></html>'
+write(root .. "/steamui/index.html", hashed)
+local h_ok, h_changed = preload.sync(runtime, root)
+assert(h_ok and h_changed == true, "contenthash module library.js anchor is accepted")
+local h_patched = read(root .. "/steamui/index.html")
+assert(h_patched:find(preload.GUARD_START, 1, true) < h_patched:find('CLSTAMP', 1, true))
+assert(h_patched:find('/library.js?contenthash=U-QAYmgs', 1, true) < h_patched:find(preload.RUNTIME_START, 1, true))
+local h_clean_ok = preload.sync(nil, root)
+assert(h_clean_ok and read(root .. "/steamui/index.html") == hashed,
+  "disabling themes restores exact contenthash Steam index")
+
 -- Unknown Steam layouts must fail closed: never edit an index whose library
 -- anchor cannot be identified, and never leave half-installed helper files.
 local unknown = '<html><head><script src="/different.js"></script></head></html>'

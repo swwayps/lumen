@@ -66,7 +66,7 @@ end
 -- selected for SharedJSContext — running it in the main client shell breaks the
 -- native top menubar. So production config passes no title targets, only the
 -- web-view origins. See tools/test_inject.lua.
-function cdp.select_targets(targets, wanted_titles, wanted_origins, wanted_url_frags)
+function cdp.select_targets(targets, wanted_titles, wanted_origins, wanted_url_frags, empty_title_url_frags)
   local out = {}
   if type(targets) ~= "table" then return out end
   for _, t in ipairs(targets) do
@@ -77,6 +77,12 @@ function cdp.select_targets(targets, wanted_titles, wanted_origins, wanted_url_f
       end
       if not match and t.url and wanted_url_frags then
         for _, frag in ipairs(wanted_url_frags) do
+          if t.url:find(frag, 1, true) then match = true; break end
+        end
+      end
+      if not match and t.url and empty_title_url_frags
+          and (t.title == nil or t.title == "") then
+        for _, frag in ipairs(empty_title_url_frags) do
           if t.url:find(frag, 1, true) then match = true; break end
         end
       end
@@ -113,26 +119,30 @@ end
 -- frontend and the Lumen settings menu to stop sharing one binding, because the
 -- menu is deliberately injected into the web view so its overlay can render above
 -- it. Do not read this flag as evidence that the split exists.
-function cdp.route_targets(targets, channels)
+function cdp.route_targets(targets, channels, opts)
   local out = {}
   if type(targets) ~= "table" or type(channels) ~= "table" then return out end
+  local gamepad_ui = type(opts) == "table" and opts.gamepad_ui == true
   local seen = {}
   for _, ch in ipairs(channels) do
-    local matched = cdp.select_targets(targets, ch.titles, ch.origins, ch.urls)
-    if ch.title_patterns then
-      for _, t in ipairs(targets) do
-        if t.webSocketDebuggerUrl and title_pattern_match(t.title, ch.title_patterns) then
-          matched[#matched+1] = t
+    if not (ch.desktop_only and gamepad_ui) then
+      local matched = cdp.select_targets(
+        targets, ch.titles, ch.origins, ch.urls, ch.empty_title_urls)
+      if ch.title_patterns then
+        for _, t in ipairs(targets) do
+          if t.webSocketDebuggerUrl and title_pattern_match(t.title, ch.title_patterns) then
+            matched[#matched+1] = t
+          end
         end
       end
-    end
-    for _, t in ipairs(matched) do
-      if not seen[t.webSocketDebuggerUrl] then
-        seen[t.webSocketDebuggerUrl] = true
-        out[#out + 1] = {
-          target = t, assets = ch.assets,
-          control = ch.control, remote = ch.remote, browser = ch.browser,
-        }
+      for _, t in ipairs(matched) do
+        if not seen[t.webSocketDebuggerUrl] then
+          seen[t.webSocketDebuggerUrl] = true
+          out[#out + 1] = {
+            target = t, assets = ch.assets,
+            control = ch.control, remote = ch.remote, browser = ch.browser,
+          }
+        end
       end
     end
   end

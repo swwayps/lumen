@@ -289,7 +289,36 @@ local READY_MARKERS = {
   "Supernav", "Root Menu", "store.steampowered.com",
   "Steam Big Picture Mode", "QuickAccess_", "MainMenu_",
 }
+local function is_local_steamui_url(url)
+  if url == "" then return true end
+  return url:find("^about:") ~= nil
+    or url:find("^https?://steamloopback%.host") ~= nil
+end
+
+-- Gamepad UI is a Steam-client property, not a distribution property. Match
+-- the shell markers used by Steam itself across all client locales so SteamOS,
+-- Bazzite, ChimeraOS and ordinary Big Picture sessions all take the same path.
+function injector.targets_have_gamepad_ui(targets)
+  for _, target in ipairs(targets or {}) do
+    local title = tostring(target.title or ""):lower()
+    local url = tostring(target.url or ""):lower()
+    if title == "steam big picture mode" or
+       url:find("in_gamepadui=true", 1, true) or
+       url:find("in_gamescope=true", 1, true) or
+       title:find("quickaccess_", 1, true) or
+       title:find("mainmenu_", 1, true) or
+       (is_local_steamui_url(url) and (
+         title:find("big picture", 1, true) or
+         title:find("big-picture", 1, true) or
+         title == "sp bpm")) then
+      return true
+    end
+  end
+  return false
+end
+
 function injector.targets_ui_ready(targets)
+  if injector.targets_have_gamepad_ui(targets) then return true end
   for _, target in ipairs(targets or {}) do
     local hay = (target.title or "") .. " " .. (target.url or "")
     for _, mark in ipairs(READY_MARKERS) do
@@ -307,26 +336,16 @@ local function ui_is_ready()
   return injector.targets_ui_ready(targets)
 end
 
--- Gamepad UI is a Steam-client property, not a distribution property. Match
--- the shell markers used by Steam itself so SteamOS, Bazzite, ChimeraOS and
--- ordinary Big Picture sessions all take the same path.
-function injector.targets_have_gamepad_ui(targets)
-  for _, target in ipairs(targets or {}) do
-    local title = tostring(target.title or ""):lower()
-    local url = tostring(target.url or ""):lower()
-    if title == "steam big picture mode" or
-       url:find("in_gamepadui=true", 1, true) or
-       url:find("in_gamescope=true", 1, true) then
-      return true
-    end
-  end
-  return false
-end
-
 -- The shell hosting Lumen's menu UI. Only the desktop shell gets the menu
 -- bundle (see boot.lua channels), so menu relays must target no other title.
 function injector.is_menu_shell_title(title)
   return title == "Steam"
+end
+
+function injector.is_menu_shell_target(title, url)
+  if injector.is_menu_shell_title(title) then return true end
+  if title ~= nil and title ~= "" then return false end
+  return tostring(url or ""):find("browserType=4", 1, true) ~= nil
 end
 
 local function menu_webview_url(url)
@@ -660,7 +679,9 @@ function injector.recovery_candidate(target)
 end
 
 function injector.route_targets_with_recovery(targets, channels)
-  local routed = cdp.route_targets(targets, channels)
+  local routed = cdp.route_targets(targets, channels, {
+    gamepad_ui = injector.targets_have_gamepad_ui(targets),
+  })
   local matched, recovery_assets = {}, nil
   for _, route in ipairs(routed) do
     matched[route.target.webSocketDebuggerUrl] = true
@@ -1093,8 +1114,8 @@ function Conn:inject()
   for _, js in ipairs(a.js or {}) do
     send_cmd(c, s, "Runtime.evaluate", { expression = js, returnByValue = true })
   end
-  if self.manager and (injector.is_menu_shell_title(self.title)
-      or tostring(self.url or ""):find("browserType=4", 1, true)) then
+  if self.manager and not self.manager:is_gamepad_ui()
+      and injector.is_menu_shell_target(self.title, self.url) then
     local vis = self.manager:has_visible_webview() and "true" or "false"
     send_cmd(c, s, "Runtime.evaluate",
       { expression = "window.__lumenWebviewVisible=" .. vis, returnByValue = true })
@@ -2707,11 +2728,10 @@ function State:_fire_on_top(expr, deps)
   end
 
   local function fire_shell()
+    if self:is_gamepad_ui() then return false, nil end
     local shell_fired = false
     for _, conn in pairs(self.conns) do
-      local u = conn.url or ""
-      if conn.sock and (injector.is_menu_shell_title(conn.title)
-          or u:find("browserType=4", 1, true)) then
+      if conn.sock and injector.is_menu_shell_target(conn.title, conn.url) then
         shell_fired = fire(conn) or shell_fired
       end
     end
@@ -2759,13 +2779,12 @@ function State:has_visible_webview()
 end
 
 function State:_sync_shell_webview_flag(force_value)
+  if self:is_gamepad_ui() then return end
   local visible = force_value
   if visible == nil then visible = self:has_visible_webview() end
   local expr = "window.__lumenWebviewVisible=" .. (visible and "true" or "false")
   for _, conn in pairs(self.conns) do
-    local u = conn.url or ""
-    if conn.sock and (injector.is_menu_shell_title(conn.title)
-        or u:find("browserType=4", 1, true)) then
+    if conn.sock and injector.is_menu_shell_target(conn.title, conn.url) then
       send_cmd(conn.sock, conn.session, "Runtime.evaluate",
         { expression = expr, returnByValue = true })
     end
@@ -2773,11 +2792,10 @@ function State:_sync_shell_webview_flag(force_value)
 end
 
 function State:_close_shell_overlay()
+  if self:is_gamepad_ui() then return end
   local expr = "window.__lumenCloseOverlay&&window.__lumenCloseOverlay()"
   for _, conn in pairs(self.conns) do
-    local u = conn.url or ""
-    if conn.sock and (injector.is_menu_shell_title(conn.title)
-        or u:find("browserType=4", 1, true)) then
+    if conn.sock and injector.is_menu_shell_target(conn.title, conn.url) then
       send_cmd(conn.sock, conn.session, "Runtime.evaluate",
         { expression = expr, returnByValue = true })
     end
@@ -2850,10 +2868,10 @@ function State:set_view_visibility(ws_url, visible, sync_shell)
 end
 
 function State:_open_shell_overlay()
+  if self:is_gamepad_ui() then return end
   local expr = "window.__lumenOpenOverlay&&window.__lumenOpenOverlay()"
   for _, conn in pairs(self.conns) do
-    local u = conn.url or ""
-    if conn.sock and (conn.title == "Steam" or u:find("browserType=4",1,true)) then
+    if conn.sock and injector.is_menu_shell_target(conn.title, conn.url) then
       send_cmd(conn.sock, conn.session, "Runtime.evaluate",
         {expression=expr,returnByValue=true})
       return

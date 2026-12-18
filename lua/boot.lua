@@ -404,11 +404,12 @@ local function build_channels(theme_config, clean_previous)
     -- Steam hides it) so the overlay can render above that composited view.
     { title_patterns = { "^data:text/html" }, browser = true,
       assets = build_menu_assets(false, theme_key, true) },
-    -- Title can be empty for the first seconds after RestartJSContext. The
-    -- stable browserType=4 flag identifies the main client shell before React
-    -- assigns the "Steam" title, preventing a theme-only connection from
-    -- claiming it first and leaving the Lumen access button absent.
-    { titles = { ["Steam"] = true }, urls = { "browserType=4" },
+    -- Title can be empty for the first seconds after RestartJSContext. Match
+    -- browserType=4 ONLY while the title is still empty (and never in Gamepad
+    -- UI): under Gamescope, SP BPM also uses browserType=4 with a localized
+    -- Big Picture title and must never receive the desktop menu bundle.
+    { titles = { ["Steam"] = true }, empty_title_urls = { "browserType=4" },
+      desktop_only = true,
       assets = build_menu_assets(true, theme_key) },
     -- Control link to the only context with SteamClient. The tiny toast bridge
     -- also renders queued service alerts inside Gamepad UI.

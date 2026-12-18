@@ -110,6 +110,7 @@ function preload.patch_html(body)
   if not first_script then return nil, "SteamUI index has no script anchor" end
 
   local library_start = clean:find('<script[^>]-src=["\']/library%.js["\'][^>]*>')
+    or clean:find('<script[^>]-src=["\']/library%.js%?[^"\']*["\'][^>]*>')
   if not library_start then
     return nil, "SteamUI index library.js anchor was not recognized"
   end
