@@ -270,14 +270,20 @@
     return best;
   }
 
+  function setStylePropIfChanged(style, prop, val, priority) {
+    if (!style) return;
+    if (typeof style.getPropertyValue === "function" && style.getPropertyValue(prop) === val) return;
+    style.setProperty(prop, val, priority || "");
+  }
+
   function setFallbackPosition(btn, left, top, size) {
-    btn.style.setProperty("left", Math.round(left) + "px", "important");
-    btn.style.setProperty("right", "auto", "important");
-    btn.style.setProperty("top", Math.round(top) + "px", "important");
+    setStylePropIfChanged(btn.style, "left", Math.round(left) + "px", "important");
+    setStylePropIfChanged(btn.style, "right", "auto", "important");
+    setStylePropIfChanged(btn.style, "top", Math.round(top) + "px", "important");
     if (size && size > 0) {
       var s = Math.round(size) + "px";
-      btn.style.setProperty("width", s, "important");
-      btn.style.setProperty("height", s, "important");
+      setStylePropIfChanged(btn.style, "width", s, "important");
+      setStylePropIfChanged(btn.style, "height", s, "important");
     }
   }
 
@@ -305,13 +311,42 @@
     return true;
   }
 
-  function fallbackPositionSafe(btn, host, left, top, size) {
-    if (!document.elementFromPoint) return true;
-    var s = size || 26;
-    setFallbackPosition(btn, left, top, s);
-    var oldPointer = btn.style.getPropertyValue("pointer-events");
-    var oldPriority = btn.style.getPropertyPriority("pointer-events");
+  function isModalOcclusion(hit) {
+    for (var node = hit, depth = 0; node && depth < 12; node = node.parentElement, depth++) {
+      if (node.id === OVERLAY_ID) return true;
+      if (String(node.tagName || "").toUpperCase() === "DIALOG") return true;
+      var cl = node.classList;
+      if (cl && typeof cl.contains === "function") {
+        if (cl.contains("FullModalOverlay") || cl.contains("ModalDialogPopup") ||
+            cl.contains("ModalPosition") || cl.contains("ModalOverlayBackground")) {
+          return true;
+        }
+      }
+      if (typeof node.getAttribute === "function") {
+        if (node.getAttribute("role") === "dialog" || node.getAttribute("aria-modal") === "true") {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
+  function withButtonHiddenFromHitTest(btn, fn) {
+    if (!btn || !btn.style || !document.elementFromPoint) return fn();
+    var oldPointer = typeof btn.style.getPropertyValue === "function" ? btn.style.getPropertyValue("pointer-events") : "";
+    var oldPriority = typeof btn.style.getPropertyPriority === "function" ? btn.style.getPropertyPriority("pointer-events") : "";
     btn.style.setProperty("pointer-events", "none", "important");
+    try {
+      return fn();
+    } finally {
+      if (oldPointer) btn.style.setProperty("pointer-events", oldPointer, oldPriority);
+      else btn.style.removeProperty("pointer-events");
+    }
+  }
+
+  function probeFallbackSlotDetail(host, left, top, size) {
+    if (!document.elementFromPoint) return { safe: true, modalOccluded: false };
+    var s = size || 26;
     var inset = Math.max(2, Math.min(4, Math.floor(s / 6)));
     var points = [
       [left + s / 2, top + s / 2],
@@ -320,15 +355,24 @@
       [left + s / 2, top + inset], [left + s / 2, top + s - inset],
       [left + inset, top + s / 2], [left + s - inset, top + s / 2]
     ];
-    var safe = true;
     for (var i = 0; i < points.length; i++) {
-      if (!freeHostHit(document.elementFromPoint(points[i][0], points[i][1]), host)) {
-        safe = false;
-        break;
+      var hit = document.elementFromPoint(points[i][0], points[i][1]);
+      if (!freeHostHit(hit, host)) {
+        return { safe: false, modalOccluded: isModalOcclusion(hit) };
       }
     }
-    if (oldPointer) btn.style.setProperty("pointer-events", oldPointer, oldPriority);
-    else btn.style.removeProperty("pointer-events");
+    return { safe: true, modalOccluded: false };
+  }
+
+  function fallbackPositionSafe(btn, host, left, top, size) {
+    if (!document.elementFromPoint) {
+      setFallbackPosition(btn, left, top, size || 26);
+      return true;
+    }
+    var safe = withButtonHiddenFromHitTest(btn, function () {
+      return probeFallbackSlotDetail(host, left, top, size).safe;
+    });
+    if (safe) setFallbackPosition(btn, left, top, size || 26);
     return safe;
   }
 
@@ -623,29 +667,39 @@
       addCandidate(geom.hostRect.right - defaultBox.size - 6, defaultBox);
     }
 
-    // Pass 1: strict — zero bounding-box collision AND live elementFromPoint clear.
+    // Pass 1 & 1b: strict — zero bounding-box collision AND live elementFromPoint clear.
+    // Hide btn from hit-testing ONCE for the entire probe phase without mutating
+    // btn.style per candidate so Blink never runs synchronous RecalcStyle/Layout
+    // inside the scan loop.
     var refNode = activeHost || activeRoot;
-    for (var i = 0; i < candidates.length; i++) {
-      var cand = candidates[i];
-      if (overlapsAnyControl(cand.left, cand.top, cand.size, controls, 2)) continue;
-      if (fallbackPositionSafe(btn, activeHost, cand.left, cand.top, cand.size)) {
-        lastFallbackHostRect = snapshotRect(refNode);
-        return true;
+    var strictMatch = withButtonHiddenFromHitTest(btn, function () {
+      var modalBlocked = false;
+      for (var i = 0; i < candidates.length; i++) {
+        var cand = candidates[i];
+        if (overlapsAnyControl(cand.left, cand.top, cand.size, controls, 2)) continue;
+        var res = probeFallbackSlotDetail(activeHost, cand.left, cand.top, cand.size);
+        if (res.safe) return cand;
+        if (res.modalOccluded) { modalBlocked = true; break; }
       }
-    }
 
-    // Pass 1b: bounded scan inside host when an unmeasured fixed control covers
-    // the direct adjacent slot.
-    if (geom.hostRect && geom.hostRect.width >= 40) {
-      var scanMin = Math.max(minBoundLeft, Math.round(geom.hostRect.left + 4));
-      var scanMax = Math.min(maxBoundRight - defaultBox.size, Math.round(geom.hostRect.right - defaultBox.size - 4));
-      for (var left = scanMax; left >= scanMin; left -= 8) {
-        if (overlapsAnyControl(left, defaultBox.top, defaultBox.size, controls, 2)) continue;
-        if (fallbackPositionSafe(btn, activeHost, left, defaultBox.top, defaultBox.size)) {
-          lastFallbackHostRect = snapshotRect(refNode);
-          return true;
+      // Pass 1b: bounded scan inside host when an unmeasured fixed control covers
+      // the direct adjacent slot. Skip if a modal dialog currently covers the bar.
+      if (!modalBlocked && geom.hostRect && geom.hostRect.width >= 40) {
+        var scanMin = Math.max(minBoundLeft, Math.round(geom.hostRect.left + 4));
+        var scanMax = Math.min(maxBoundRight - defaultBox.size, Math.round(geom.hostRect.right - defaultBox.size - 4));
+        for (var left = scanMax; left >= scanMin; left -= 8) {
+          if (overlapsAnyControl(left, defaultBox.top, defaultBox.size, controls, 2)) continue;
+          var sres = probeFallbackSlotDetail(activeHost, left, defaultBox.top, defaultBox.size);
+          if (sres.safe) return { left: left, top: defaultBox.top, size: defaultBox.size };
+          if (sres.modalOccluded) break;
         }
       }
+      return null;
+    });
+    if (strictMatch) {
+      setFallbackPosition(btn, strictMatch.left, strictMatch.top, strictMatch.size);
+      lastFallbackHostRect = snapshotRect(refNode);
+      return true;
     }
 
     // Pass 2: overlay-tolerant — when a full-width custom header covers the
@@ -703,7 +757,7 @@
     if (document.elementFromPoint) {
       var hit = document.elementFromPoint(rect.left + rect.width / 2,
                                           rect.top + rect.height / 2);
-      if (hit !== btn && !(btn.contains && btn.contains(hit))) return false;
+      if (hit !== btn && !(btn.contains && btn.contains(hit)) && !isModalOcclusion(hit)) return false;
     }
     return true;
   }
@@ -718,7 +772,10 @@
     var geom = resolveHeaderGeometry(activeHost, activeRoot);
     var controls = collectHeaderControls(activeRoot, activeHost, btn, geom);
     if (overlapsAnyControl(rect.left, rect.top, rect.width, controls, 2)) return false;
-    return fallbackPositionSafe(btn, activeHost, rect.left, rect.top, rect.width);
+    return withButtonHiddenFromHitTest(btn, function () {
+      var res = probeFallbackSlotDetail(activeHost, rect.left, rect.top, rect.width);
+      return res.safe || res.modalOccluded;
+    });
   }
 
   function scheduleFallbackPosition() {
@@ -954,7 +1011,7 @@
           hit = document.elementFromPoint(rect.left + rect.width / 2,
                                           rect.top + rect.height / 2);
         }
-        var reachable = !document.elementFromPoint || hit === btn || btn.contains(hit);
+        var reachable = !document.elementFromPoint || hit === btn || btn.contains(hit) || isModalOcclusion(hit);
         if (cs.display !== "none" && cs.visibility !== "hidden" &&
             Number(cs.opacity || 1) > 0 && rect.width > 0 && rect.height > 0 && reachable) {
           missingChecks = 0;

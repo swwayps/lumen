@@ -1417,4 +1417,102 @@ function runWatchdogFastPathTest() {
 runWatchdogFastPathTest();
 console.log("ok   [fix2 watchdog fast-path]: skips full scan when healthy, recovers on occlusion/detachment");
 
+// Regression: Pass 1b fallback scan must not mutate btn.style on every step
+// (avoids N synchronous Blink RecalcStyle + Layout loops), and an open Steam
+// modal (.FullModalOverlay / .ModalPosition) must not trigger watchdog rebuilds.
+function runFallbackNoLayoutThrashAndModalTest() {
+  const { root, head, body, menubar, spacer } = buildShell(["Steam", "View", "Friends", "Games", "Help"]);
+  const titlebar = menubar.parentElement;
+  titlebar.getBoundingClientRect = () => ({ x: 0, y: 0, left: 0, top: 0, right: 1600, bottom: 46, width: 1600, height: 46 });
+  menubar.getBoundingClientRect = () => ({ x: 10, y: 8, left: 10, top: 8, right: 260, bottom: 32, width: 250, height: 24 });
+  spacer.getBoundingClientRect = () => ({ x: 0, y: 0, left: 0, top: 0, right: 1600, bottom: 46, width: 1600, height: 46 });
+
+  const customHeaderCover = new El("div");
+  const modalOverlay = new El("div");
+  modalOverlay.classList.add("FullModalOverlay");
+  const modalInner = new El("div");
+  modalInner.classList.add("ModalPosition");
+  modalOverlay.appendChild(modalInner);
+
+  let modalOpen = false;
+  let styleWritesDuringScan = 0;
+  let efpCallsDuringScan = 0;
+  let trackingBtn = null;
+  const timers = [];
+
+  const doc = {
+    head, body, documentElement: root,
+    createElement: (t) => {
+      const el = new El(t);
+      const origSet = el.style.setProperty.bind(el.style);
+      el.style.setProperty = (p, v, pr) => {
+        if (el.id === "lumen-moon-btn" || el === trackingBtn) styleWritesDuringScan++;
+        return origSet(p, v, pr);
+      };
+      return el;
+    },
+    getElementById: (id) => findById(root, id),
+    querySelectorAll: () => walk(root),
+    addEventListener() {}, removeEventListener() {},
+    elementFromPoint: (x, y) => {
+      efpCallsDuringScan++;
+      if (modalOpen) return modalInner;
+      // Cover the entire header bar so Pass 1 + Pass 1b exhaust all ~120+ steps.
+      return customHeaderCover;
+    },
+  };
+  const win = {
+    innerWidth: 1600, innerHeight: 900,
+    __lumenThemeApplied: "Adwaita-for-Steam",
+    addEventListener() {}, removeEventListener() {},
+    Millennium: { callServerMethod: () => Promise.resolve("{}") },
+  };
+  const ctx = {
+    window: win, document: doc,
+    location: { hostname: "steamloopback.host" },
+    console: { log() {}, warn() {}, error() {} },
+    setTimeout(fn, delay) { const job = { fn, delay, cleared: false }; timers.push(job); return job; },
+    clearTimeout(job) { if (job) job.cleared = true; },
+    Date, Promise, Array, Set, Number, Math, String, RegExp, Object, JSON,
+    getComputedStyle: () => ({
+      display: "flex", visibility: "visible", opacity: "1",
+      backgroundColor: "rgb(20, 20, 20)", color: "rgb(220, 220, 220)",
+      getPropertyValue: () => "",
+    }),
+    MutationObserver: class { observe() {} disconnect() {} },
+    ResizeObserver: class { observe() {} disconnect() {} },
+  };
+  vm.createContext(ctx);
+  vm.runInContext(SOURCE, ctx, { filename: "lumen_menu.js" });
+
+  trackingBtn = findById(root, "lumen-moon-btn");
+  if (!trackingBtn) throw new Error("fallback button not created");
+  // Even after a full Pass 1 + Pass 1b scan across 1600px (~190 steps), style
+  // writes must be O(1) (pointer-events toggle + single final placement), NOT O(N).
+  if (styleWritesDuringScan > 12) {
+    throw new Error("Pass 1b scan thrashed btn.style (" + styleWritesDuringScan + " writes across " + efpCallsDuringScan + " probes)");
+  }
+
+  // Now open a Steam modal over the header and run the 2s watchdog tick.
+  modalOpen = true;
+  const btnBefore = trackingBtn;
+  const writesBeforeModalTick = styleWritesDuringScan;
+  const efpBeforeModalTick = efpCallsDuringScan;
+  const tick = timers.find((t) => !t.cleared && t.delay === 2000);
+  if (!tick) throw new Error("watchdog timer not scheduled");
+  tick.cleared = true;
+  tick.fn();
+  if (findById(root, "lumen-moon-btn") !== btnBefore) {
+    throw new Error("watchdog destroyed/recreated button while Steam modal was open");
+  }
+  if (styleWritesDuringScan !== writesBeforeModalTick) {
+    throw new Error("watchdog mutated btn.style while Steam modal was open (" + (styleWritesDuringScan - writesBeforeModalTick) + " writes)");
+  }
+  if (efpCallsDuringScan - efpBeforeModalTick !== 1) {
+    throw new Error("watchdog should stop after 1 modal hit-test, got " + (efpCallsDuringScan - efpBeforeModalTick));
+  }
+}
+runFallbackNoLayoutThrashAndModalTest();
+console.log("ok   [fix3 no-thrash/modal]: Pass 1b stays O(1) style writes & modals never trigger rebuilds");
+
 console.log("\nall ok");
