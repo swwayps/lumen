@@ -108,8 +108,13 @@ function loop.run(opts)
         if boot_lua_sig then
           local current_sig = loop.lua_dir_signature(lua_dir)
           if current_sig and current_sig ~= boot_lua_sig then
-            log("on-disk Lua files changed across Steam restart -> exiting for fresh sidecar")
-            if type(opts.on_exit) == "function" then pcall(opts.on_exit) end
+            if type(_G.__lumen_reexec) == "function" then
+              log("on-disk Lua files changed across Steam restart -> re-execing fresh sidecar")
+              local ok, err = _G.__lumen_reexec()
+              log("re-exec failed (" .. tostring(err or ok) .. ") -> exiting")
+            else
+              log("on-disk Lua files changed across Steam restart -> exiting for fresh sidecar")
+            end
             os.exit(0)
           end
         end

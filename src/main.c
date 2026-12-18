@@ -2,6 +2,7 @@
 #include <lua.h>
 #include <lauxlib.h>
 #include <lualib.h>
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <stdlib.h>
@@ -22,6 +23,50 @@ int luaopen_lumen_http(lua_State *L);
 int luaopen_lumen_privfs(lua_State *L);
 
 static int singleton_fd = -1;
+static char saved_argv0[4096] = {0};
+
+static void close_nonstd_fds(void) {
+    if (singleton_fd >= 0) {
+        close(singleton_fd);
+        singleton_fd = -1;
+    }
+    DIR *d = opendir("/proc/self/fd");
+    if (!d) {
+        for (int fd = 3; fd < 1024; fd++) close(fd);
+        return;
+    }
+    int dfd = dirfd(d);
+    struct dirent *ent;
+    while ((ent = readdir(d)) != NULL) {
+        char *end = NULL;
+        long fd = strtol(ent->d_name, &end, 10);
+        if (end && *end == '\0' && fd >= 3 && fd != dfd) {
+            close((int)fd);
+        }
+    }
+    closedir(d);
+}
+
+/* Re-exec Lumen in place so an updated on-disk lua/ tree (or replaced binary)
+ * takes effect across a Steam restart without dropping the running sidecar. */
+static int l_lumen_reexec(lua_State *L) {
+    close_nonstd_fds();
+    char *exec_argv[2];
+    const char *target = (saved_argv0[0] == '/' && access(saved_argv0, X_OK) == 0)
+                             ? saved_argv0
+                             : "/proc/self/exe";
+    exec_argv[0] = (char *)(saved_argv0[0] ? saved_argv0 : target);
+    exec_argv[1] = NULL;
+    execv(target, exec_argv);
+    if (strcmp(target, "/proc/self/exe") != 0) {
+        exec_argv[0] = (char *)"/proc/self/exe";
+        execv("/proc/self/exe", exec_argv);
+    }
+    int err = errno;
+    lua_pushnil(L);
+    lua_pushstring(L, strerror(err));
+    return 2;
+}
 
 static void print_usage(FILE *stream, const char *program) {
     fprintf(stream, "Usage: %s [--help | --test <path> | --eval <javascript>]\n",
@@ -115,13 +160,26 @@ int main(int argc, char **argv) {
         return 2;
     }
 
-    if (mode == MODE_RUN) {
+    if (argc > 0 && argv[0]) {
+        snprintf(saved_argv0, sizeof(saved_argv0), "%s", argv[0]);
+    }
+
+    /* LUMEN_THEME_PRELOAD_ONLY=1 is a synchronous one-shot preflight invoked by
+     * the Steam wrapper before Steam verifies its files. It opens no sockets
+     * and must not be blocked by an existing sidecar still inside its restart
+     * grace window, otherwise Steam launches without -dev and verifies against
+     * a stale patched index.html. */
+    const char *preload_only = getenv("LUMEN_THEME_PRELOAD_ONLY");
+    int is_preload_only = (preload_only && strcmp(preload_only, "1") == 0);
+    if (mode == MODE_RUN && !is_preload_only) {
         int lock_status = acquire_singleton();
         if (lock_status <= 0) return lock_status == 0 ? 0 : 1;
     }
 
     lua_State *L = luaL_newstate();
     luaL_openlibs(L);
+    lua_pushcfunction(L, l_lumen_reexec);
+    lua_setglobal(L, "__lumen_reexec");
 
     /* Preload the C modules so require("socket")/require("cjson") resolve
      * without any .so files on disk. */
