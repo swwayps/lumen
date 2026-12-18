@@ -375,8 +375,8 @@ function engine.build(config, root, options)
     function hit(list){return list.some(function(x){
       if(typeof x!=="string"||!x)return false;
       if(x.charAt(0)==="["&&x.charAt(x.length-1)==="]"){try{return !!document.querySelector(x)}catch(e){return false}}
+      if(/^\.[A-Za-z0-9_-]+$/.test(x))return probe.indexOf(x)>=0;
       if(probe.some(function(v){try{return new RegExp(x).test(v)}catch(e){return false}}))return true;
-      if(/^\.[A-Za-z0-9_-]+$/.test(x)){try{return !!document.querySelector(x)}catch(e){return false}}
       return false;
     })}
     var seenAssets={};
@@ -595,9 +595,9 @@ function engine.build(config, root, options)
       var matchers=(a.affects||[".*"]).map(function(x){
         if(typeof x!=="string"||!x)return null;
         if(x.charAt(0)==="["&&x.charAt(x.length-1)==="]")return {attrSel:x};
+        if(/^\.[A-Za-z0-9_-]+$/.test(x))return {classSel:x};
         var re=null;try{re=new RegExp(x)}catch(e){}
-        var classSel=/^\.[A-Za-z0-9_-]+$/.test(x)?x:null;
-        return re||classSel?{re:re,classSel:classSel}:null;
+        return re?{re:re}:null;
       }).filter(Boolean);
       return {a:a,m:matchers};
     });
@@ -605,8 +605,8 @@ function engine.build(config, root, options)
       for(var i=0;i<matchers.length;i++){
         var m=matchers[i];
         if(m.attrSel){try{if(d&&d.querySelector(m.attrSel))return true}catch(e){}continue}
+        if(m.classSel){if(probe.indexOf(m.classSel)>=0)return true;continue}
         if(m.re){for(var j=0;j<probe.length;j++){if(m.re.test(probe[j]))return true}}
-        if(m.classSel&&d){try{if(d.querySelector(m.classSel))return true}catch(e){}}
       }
       return false;
     }

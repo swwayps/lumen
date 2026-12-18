@@ -87,7 +87,7 @@
   function fixesAppIdFromImgs(srcs) {
     if (!srcs || !srcs.length) return null;
     var rank = function (s) {
-      if (/\/library_hero\.jpg/.test(s)) return 3;
+      if (/\/library_hero\.jpg/.test(s) || /\/clientassets\/libraryhero\/\d+\//.test(s)) return 3;
       if (/\/logo\.png/.test(s)) return 2;
       if (/\/library_capsule/.test(s)) return 1;
       return 0;
@@ -97,7 +97,7 @@
       var s = String(srcs[i] || "");
       var r = rank(s);
       if (r <= bestRank) continue;
-      var m = s.match(/\/assets\/(\d+)\//);
+      var m = s.match(/\/(?:assets|clientassets\/libraryhero)\/(\d+)\//);
       if (m) { best = parseInt(m[1], 10); bestRank = r; }
     }
     return best;
@@ -481,8 +481,10 @@
 
   // ── DOM glue ───────────────────────────────────────────────────────────────
 
+  var FX_HERO_SELECTOR = 'img[src*="library_hero"], img[src*="/libraryhero/"]';
+
   function fixesHeroSrc() {
-    var img = document.querySelector('img[src*="library_hero"]');
+    var img = document.querySelector(FX_HERO_SELECTOR);
     return img && img.src ? img.src : "";
   }
 
@@ -492,9 +494,40 @@
     var srcs = [];
     for (var i = 0; i < imgs.length; i++) {
       var s = imgs[i].src || "";
-      if (s.indexOf("/assets/") !== -1) srcs.push(s);
+      if (s.indexOf("/assets/") !== -1 || s.indexOf("/libraryhero/") !== -1) srcs.push(s);
     }
     return fixesAppIdFromImgs(srcs);
+  }
+
+  function isClippedByAncestor(el) {
+    if (!el || typeof el.getBoundingClientRect !== "function" ||
+        typeof window.getComputedStyle !== "function") return false;
+    var er = el.getBoundingClientRect();
+    if (!er || er.width <= 0 || er.height <= 0) return false;
+    var node = el;
+    for (var up = 0; up < 6 && node; up++) {
+      var ncs;
+      try { ncs = window.getComputedStyle(node); } catch (e) { ncs = null; }
+      var pos = ncs && ncs.position;
+      if (pos === "fixed") break;
+      var cur = (pos === "absolute") ? node.offsetParent : node.parentElement;
+      if (!cur || cur === document.body || cur === document.documentElement) break;
+      var cs;
+      try { cs = window.getComputedStyle(cur); } catch (e) { node = cur; continue; }
+      if (cs) {
+        var clipX = cs.overflowX === "hidden" || cs.overflowX === "clip" || cs.overflow === "hidden" || cs.overflow === "clip";
+        var clipY = cs.overflowY === "hidden" || cs.overflowY === "clip" || cs.overflow === "hidden" || cs.overflow === "clip";
+        if (clipX || clipY) {
+          var cr = typeof cur.getBoundingClientRect === "function" ? cur.getBoundingClientRect() : null;
+          if (cr) {
+            if (clipX && (cr.width <= 1 || er.right <= cr.left + 1 || er.left >= cr.right - 1)) return true;
+            if (clipY && (cr.height <= 1 || er.bottom <= cr.top + 1 || er.top >= cr.bottom - 1)) return true;
+          }
+        }
+      }
+      node = cur;
+    }
+    return false;
   }
 
   // Real on-screen visibility. Steam renders MULTIPLE copies of the app-detail
@@ -502,10 +535,14 @@
   function fixesVisible(el) {
     try {
       if (typeof el.checkVisibility === "function") {
-        return el.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true });
+        if (!el.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true })) return false;
+      } else if (!el.offsetParent) {
+        return false;
       }
-    } catch (e) {}
-    return !!el.offsetParent;
+    } catch (e) {
+      if (!el.offsetParent) return false;
+    }
+    return !isClippedByAncestor(el);
   }
 
   // Locate the gear (Manage) button on the live action row. Locale-independent.
@@ -530,13 +567,19 @@
       cands.push({ el: el, x: r.left, y: r.top });
     }
     if (!cands.length) return null;
-    var y0 = Infinity;
-    for (var j = 0; j < cands.length; j++) if (cands[j].y < y0) y0 = cands[j].y;
-    var row = [];
-    for (var k = 0; k < cands.length; k++) if (Math.abs(cands[k].y - y0) < 28) row.push(cands[k]);
-    if (row.length < 2) return null;       // a lone top gear (Downloads page) is NOT the game action bar
-    var pick = fixesPickGear(row);
-    return pick ? pick.el : null;
+    cands.sort(function (a, b) { return a.y - b.y; });
+    for (var j = 0; j < cands.length; j++) {
+      var y0 = cands[j].y;
+      var row = [];
+      for (var k = 0; k < cands.length; k++) {
+        if (Math.abs(cands[k].y - y0) < 28) row.push(cands[k]);
+      }
+      if (row.length >= 2) {
+        var pick = fixesPickGear(row);
+        return pick ? pick.el : null;
+      }
+    }
+    return null;       // a lone top gear (Downloads page) is NOT the game action bar
   }
 
   function makeFixesButton() {
@@ -593,6 +636,73 @@
   // tightening that margin-left to the native gear/info gap, remembering the
   // original so removeFixesButton() can restore it. Falls back to the in-row
   // placement if the ancestry isn't present.
+  // Generic fallback when a theme moves the gear out of flow (position: absolute)
+  // and collapses or clips the original action bar with overflow: hidden. Place
+  // the entry in the gear's positioned containing block, flush-left of the
+  // right-side action cluster on the gear's visual row, anchored by `right` so
+  // it tracks resizes and scrolls natively with the game header.
+  function placeFixesButtonBesideGear(btn, gear) {
+    var gearWrap = gear && gear.parentElement;
+    var host = (gearWrap && gearWrap.offsetParent) || (gear && gear.offsetParent) || null;
+    if (!host || host === document.body || host === document.documentElement) {
+      var cur = gearWrap && gearWrap.parentElement;
+      for (var up = 0; up < 6 && cur; up++, cur = cur.parentElement) {
+        var cs = window.getComputedStyle(cur);
+        var r = cur.getBoundingClientRect();
+        if (cs && cs.position !== "static" && r.width > 120 && r.height > 40 &&
+            cs.overflow !== "hidden" && cs.overflow !== "clip") {
+          host = cur;
+          break;
+        }
+      }
+    }
+    if (!host || typeof host.getBoundingClientRect !== "function") return false;
+    var hostRect = host.getBoundingClientRect();
+    var gearRect = gear.getBoundingClientRect();
+    if (hostRect.width <= 0 || hostRect.height <= 0 || gearRect.width <= 0) return false;
+
+    var gearCy = gearRect.top + gearRect.height / 2;
+    var rowBtns = [];
+    var allBtns = host.querySelectorAll('[role="button"], button');
+    for (var i = 0; i < allBtns.length; i++) {
+      var el = allBtns[i];
+      if (el === btn || el.id === FX_BTN_ID) continue;
+      var br = el.getBoundingClientRect();
+      if (!br || br.width < 16 || br.height < 16 || br.width > 420) continue;
+      if (Math.abs((br.top + br.height / 2) - gearCy) > 24) continue;
+      rowBtns.push(br);
+    }
+    rowBtns.sort(function (a, b) { return b.right - a.right; });
+    var clusterLeft = gearRect.left;
+    var gap = 8;
+    for (var j = 0; j < rowBtns.length; j++) {
+      var rb = rowBtns[j];
+      if (rb.right <= clusterLeft + 2 && (clusterLeft - rb.right) <= 28) {
+        var d = clusterLeft - rb.right;
+        if (d >= 4 && d <= 24) gap = Math.round(d);
+        clusterLeft = rb.left;
+      }
+    }
+
+    btn.style.position = "absolute";
+    btn.style.zIndex = "3";
+    btn.style.margin = "0";
+    host.appendChild(btn);
+    var btnRect = btn.getBoundingClientRect();
+    var bw = btnRect && btnRect.width > 0 ? btnRect.width : 108;
+    var bh = btnRect && btnRect.height > 0 ? btnRect.height : 31;
+    var topPx = Math.round((gearCy - bh / 2) - hostRect.top);
+    var rightPx = Math.round(hostRect.right - (clusterLeft - gap));
+    var maxRight = Math.max(0, Math.round(hostRect.width - bw - 8));
+    if (rightPx > maxRight) rightPx = maxRight;
+    if (rightPx < 0) rightPx = 0;
+    btn.style.top = topPx + "px";
+    btn.style.right = rightPx + "px";
+    btn.style.left = "auto";
+    _fxAnchor = null;
+    return true;
+  }
+
   function ensureFixesButton(gear) {
     if (document.getElementById(FX_BTN_ID)) return true;
     if (!gear) return false;
@@ -602,6 +712,18 @@
     var clusterWrap = iconRow && iconRow.parentElement; // wrapper pinned to the bar's right
     var bar = clusterWrap && clusterWrap.parentElement; // the wide action bar row
     var btn = makeFixesButton();
+    function finalizeOrReposition() {
+      if (isClippedByAncestor(btn)) {
+        if (_fxCluster) {
+          try { _fxCluster.style.marginLeft = _fxClusterOrigMl || ""; } catch (e) {}
+          _fxCluster = null; _fxClusterOrigMl = null;
+        }
+        if (btn.parentElement) btn.remove();
+        if (!placeFixesButtonBesideGear(btn, gear)) return false;
+      }
+      attachFixesButtonFocus(btn);
+      return true;
+    }
     // The desktop shell and Gamepad UI nest the gear at DIFFERENT depths, so a
     // fixed "two levels up" lands in the wrong place in one of them (in Gamepad
     // UI it put the entry above the Play button). Resolve the action row by
@@ -667,8 +789,7 @@
           rowChild.style.marginLeft = Math.round(iconGap - actual) + "px";
         }
       } catch (e) {}
-      attachFixesButtonFocus(btn);
-      return true;
+      return finalizeOrReposition();
     }
     if (bar && clusterWrap && bar.contains(clusterWrap)) {
       btn.style.alignSelf = "center";
@@ -688,15 +809,13 @@
           }
         }
       } catch (e) {}
-      attachFixesButtonFocus(btn);
-      return true;
+      return finalizeOrReposition();
     }
     // Fallback: original in-row placement left of the gear (may shrink icons).
     if (!gearWrap || !gearWrap.parentElement) return false;
     gearWrap.parentElement.insertBefore(btn, gearWrap);
     _fxAnchor = gearWrap;
-    attachFixesButtonFocus(btn);
-    return true;
+    return finalizeOrReposition();
   }
 
   // Remove the entry and restore the icon cluster's original left margin.
@@ -738,7 +857,7 @@
       try {
         syncFixesThemePalette(false);
         if (window.__lumenFixesMenuEnabled === false) { removeFixesButton(); return; }
-        if (!document.querySelector('img[src*="library_hero"]')) { removeFixesButton(); return; }
+        if (!document.querySelector(FX_HERO_SELECTOR)) { removeFixesButton(); return; }
         // Only for games added via LuaTools (present in the fetched added-set).
         if (!fixesAppAllowed(currentFixesAppId(), fxAddedApps)) { removeFixesButton(); return; }
         var existing = document.getElementById(FX_BTN_ID);

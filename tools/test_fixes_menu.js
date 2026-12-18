@@ -77,6 +77,10 @@ const REAL = [
   "https://steamloopback.host/assets/974740/header.jpg?c=3",
 ];
 eq("appid: hero wins over shelf headers", appId(REAL), 322330);
+eq("appid: fallback clientassets/libraryhero works", appId([
+  "https://steamloopback.host/clientassets/libraryhero/512020/screenshot/ss_004e7dd8.jpg",
+  "https://steamloopback.host/assets/981700/header.jpg?c=2",
+]), 512020);
 eq("appid: logo when no hero", appId([
   "https://steamloopback.host/assets/620/x/logo.png",
   "https://steamloopback.host/assets/440/header.jpg",

@@ -177,7 +177,11 @@ do
     "main shell matches ^Steam$ immediately after RestartJSContext even before document.title is set")
   assert(runtime.popup_hook:find("querySelector", 1, true)
       and runtime.assets.js[1]:find("querySelector", 1, true),
-    "surface matchers support CSS attribute and class selectors used by Millennium themes")
+    "surface matchers support CSS attribute selectors used by Millennium themes")
+  assert(not runtime.popup_hook:find("d.querySelector(m.classSel)", 1, true)
+      and runtime.popup_hook:find("probe.indexOf(m.classSel)>=0", 1, true)
+      and runtime.assets.js[1]:find("probe.indexOf(x)>=0", 1, true),
+    "class surface matchers check root html/body classes instead of matching hidden DOM descendants")
   assert(runtime.assets.shared_reload_guard_js == runtime.popup_guard_hook
       and runtime.assets.shared_reload_theme_js == runtime.popup_hook,
     "runtime exposes document-start reload hooks for SharedJSContext")
