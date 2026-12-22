@@ -315,7 +315,7 @@
     pctrl.className = "lumen-ctrl";
     var sel = document.createElement("select");
     [["local", S.providerNone], ["folder", S.providerFolder],
-     ["gdrive", S.providerGdrive], ["onedrive", S.providerOnedrive],
+     ["gdrive", S.providerGdriveOption || S.providerGdrive], ["onedrive", S.providerOnedrive],
      ["r2", S.providerR2], ["s3", S.providerS3], ["luacloud", S.providerLuaCloud]]
       .forEach(function (opt) {
         var o = document.createElement("option");
@@ -375,6 +375,13 @@
     sctrl.appendChild(btn);
     srow.appendChild(sctrl);
     body.appendChild(srow);
+    if (provider === "gdrive") {
+      var gn = document.createElement("div");
+      gn.className = "lumen-desc";
+      gn.style.marginTop = "8px";
+      gn.textContent = S.localNote;
+      body.appendChild(gn);
+    }
 
     } else {
       cloudRenderProviderSettings(body, S, provider);

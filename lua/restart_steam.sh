@@ -140,34 +140,66 @@ mkdir -p "$restart_state_dir" 2>/dev/null || true
 printf '%s %s\n' "$(date '+%F %T' 2>/dev/null || printf unknown)" \
   "$restart_outcome" >>"$restart_state_dir/restart.log" 2>/dev/null || true
 
-# This polling exists only inside an explicit restart; it is not part of
-# Lumen's steady-state loop.
-for _ in $(seq 1 75); do
-  if ! pgrep -x steam >/dev/null 2>&1 \
-      && ! pgrep -f 'steamwebhelper' >/dev/null 2>&1 \
-      && ! pgrep -f '/steam.sh([[:space:]]|$)' >/dev/null 2>&1 \
-      && ! pgrep -f 'srt-logger' >/dev/null 2>&1; then
-    break
-  fi
-  sleep 0.2
+# Only the Steam client and its webhelper gate a relaunch (Steam's single-instance
+# IPC endpoint belongs to them). `steam.sh` is the parent wrapper and `srt-logger`
+# helpers are reparented to init; waiting on or aborting over either caused
+# restarts to stall or fail outright.
+client_alive() {
+  pgrep -x steam >/dev/null 2>&1 && return 0
+  pgrep -x steamwebhelper >/dev/null 2>&1 && return 0
+  return 1
+}
+
+# Wait briefly for steamwebhelper children to finish tearing down after steam exits.
+for _ in $(seq 1 30); do
+  client_alive || break
+  sleep 0.1
 done
 
-if pgrep -x steam >/dev/null 2>&1 \
-    || pgrep -f 'steamwebhelper' >/dev/null 2>&1 \
-    || pgrep -f '/steam.sh([[:space:]]|$)' >/dev/null 2>&1 \
-    || pgrep -f 'srt-logger' >/dev/null 2>&1; then
+if pgrep -x steamwebhelper >/dev/null 2>&1; then
+  pkill -TERM -x steamwebhelper >/dev/null 2>&1 || true
+  for _ in $(seq 1 20); do
+    client_alive || break
+    sleep 0.1
+  done
+fi
+
+if pgrep -x steamwebhelper >/dev/null 2>&1; then
+  pkill -KILL -x steamwebhelper >/dev/null 2>&1 || true
+  for _ in $(seq 1 20); do
+    client_alive || break
+    sleep 0.1
+  done
+fi
+
+if client_alive; then
   printf '%s %s\n' "$(date '+%F %T' 2>/dev/null || printf unknown)" \
     "failed" >>"$restart_state_dir/restart.log" 2>/dev/null || true
   exit 1
 fi
 
-# Clean up only residual children from the client that is already gone.
-pkill -KILL -f 'steamwebhelper' >/dev/null 2>&1 || true
-pkill -KILL -f 'srt-logger' >/dev/null 2>&1 || true
+# Brief settle so exiting IPC sockets/pipes are reaped before relaunch.
+settle="${SLS_RESTART_SETTLE_SECS:-0.5}"
+sleep "$settle"
 
-# A short quiescence period keeps the complete gap comfortably inside Lumen's
-# 45-second grace window while avoiding stale Steam IPC/session state.
-sleep 12
-cd "$HOME" || exit 1
-nohup "$LAUNCHER" 9>&- </dev/null >/dev/null 2>&1 &
+launch_detached() {
+  local runtime_dir="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
+  if [ -S "$runtime_dir/bus" ] && command -v systemd-run >/dev/null 2>&1; then
+    local -a env_args=()
+    [ -n "${DISPLAY:-}" ] && env_args+=(--setenv="DISPLAY=$DISPLAY")
+    [ -n "${WAYLAND_DISPLAY:-}" ] && env_args+=(--setenv="WAYLAND_DISPLAY=$WAYLAND_DISPLAY")
+    [ -n "${XDG_SESSION_TYPE:-}" ] && env_args+=(--setenv="XDG_SESSION_TYPE=$XDG_SESSION_TYPE")
+    [ -n "${XAUTHORITY:-}" ] && env_args+=(--setenv="XAUTHORITY=$XAUTHORITY")
+    if systemd-run --user --collect --quiet \
+        --working-directory="$HOME" \
+        "${env_args[@]}" \
+        -- "$LAUNCHER" 9>&- </dev/null >/dev/null 2>&1; then
+      return 0
+    fi
+  fi
+  cd "$HOME" || return 1
+  nohup "$LAUNCHER" 9>&- </dev/null >/dev/null 2>&1 &
+}
+
+launch_detached || exit 1
 exit 0

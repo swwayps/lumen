@@ -9,8 +9,14 @@ local function shell_quote(value)
 end
 
 function steamrestart.build_command(helper_path)
-  return "nohup bash " .. shell_quote(helper_path)
-    .. " </dev/null >/dev/null 2>&1 &"
+  local quoted = shell_quote(helper_path)
+  -- Escape Steam's systemd user unit cgroup (KillMode=control-group kills
+  -- nohup children the instant Steam exits) while keeping the desktop session.
+  return "if [ -S \"${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/bus\" ]"
+    .. " && command -v systemd-run >/dev/null 2>&1"
+    .. " && systemd-run --user --collect --quiet -- bash " .. quoted
+    .. " </dev/null >/dev/null 2>&1;"
+    .. " then :; else nohup bash " .. quoted .. " </dev/null >/dev/null 2>&1 & fi"
 end
 
 function steamrestart.build_preflight_command(helper_path)

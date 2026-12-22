@@ -145,6 +145,15 @@ run_restart() {
     bash "$RESTART_SH"
 }
 
+await_launcher() {
+  local i
+  for i in $(seq 1 40); do
+    grep -q '^launcher$' "$EVENTS" 2>/dev/null && return 0
+    command sleep 0.05
+  done
+  grep -q '^launcher$' "$EVENTS" 2>/dev/null
+}
+
 run_restart clean 1
 grep -q '^pkill -TERM -x steam$' "$EVENTS" || {
   echo "FAIL: clean restart did not request TERM first" >&2
@@ -158,7 +167,7 @@ grep -q ' clean$' "$TMP/home/.local/state/slsteam-moon/restart.log" || {
   echo "FAIL: clean restart outcome was not recorded" >&2
   exit 1
 }
-grep -q '^launcher$' "$EVENTS" || {
+await_launcher || {
   echo "FAIL: clean restart did not relaunch through the wrapper" >&2
   exit 1
 }
@@ -175,7 +184,7 @@ grep -q '^pkill -KILL -x steam$' "$EVENTS" || {
   echo "FAIL: Shutdown observation with a live Steam process did not escalate" >&2
   exit 1
 }
-grep -q '^launcher$' "$EVENTS" || {
+await_launcher || {
   echo "FAIL: stuck-clean restart did not relaunch after escalation" >&2
   exit 1
 }
@@ -212,18 +221,11 @@ grep -q ' escalated$' "$TMP/home/.local/state/slsteam-moon/restart.log" || {
 
 : >"$EVENTS"
 printf '%s\n' before >"$BOOTSTRAP_LOG"
-printf '%s\n' alive >"$STATE"
+rm -f "$STATE"
 printf '%s\n' alive >"$STEAM_SH_STATE"
-if run_restart residual-steam-sh 0; then
-  echo "FAIL: restart succeeded while the previous steam.sh process remained alive" >&2
-  exit 1
-fi
-if grep -q '^launcher$' "$EVENTS"; then
-  echo "FAIL: restart relaunched while the previous steam.sh process remained alive" >&2
-  exit 1
-fi
-grep -q ' failed$' "$TMP/home/.local/state/slsteam-moon/restart.log" || {
-  echo "FAIL: residual steam.sh restart failure was not recorded" >&2
+run_restart residual-steam-sh 0
+await_launcher || {
+  echo "FAIL: residual steam.sh process blocked the relaunch" >&2
   exit 1
 }
 rm -f "$STEAM_SH_STATE"
@@ -252,8 +254,12 @@ grep -q "flock -n" "$RESTART_SH" || {
   echo "FAIL: restart helper has no cross-process lock" >&2
   exit 1
 }
-grep -q '^nohup "$LAUNCHER" 9>&-' "$RESTART_SH" || {
+grep -q 'nohup "$LAUNCHER" 9>&-' "$RESTART_SH" || {
   echo "FAIL: launched Steam inherits the restart lock descriptor" >&2
+  exit 1
+}
+grep -q 'systemd-run --user --collect --quiet' "$RESTART_SH" || {
+  echo "FAIL: restart helper does not isolate relaunched Steam in its own systemd unit" >&2
   exit 1
 }
 if grep -q 'setsid nohup "$LAUNCHER"' "$RESTART_SH"; then
@@ -288,23 +294,20 @@ grep -q 'restart.log' "$RESTART_SH" || {
   echo "FAIL: restart helper does not record restart outcomes" >&2
   exit 1
 }
-grep -q 'for _ in $(seq 1 75)' "$RESTART_SH" || {
-  echo "FAIL: restart helper does not wait for Steam children to exit" >&2
+grep -q 'pgrep -x steamwebhelper' "$RESTART_SH" || {
+  echo "FAIL: restart helper does not wait for steamwebhelper to exit" >&2
   exit 1
 }
-grep -Fq "pgrep -f '/steam.sh([[:space:]]|$)'" "$RESTART_SH" || {
-  echo "FAIL: helper relaunches before the previous Steam wrapper exits" >&2
+if grep -Fq "pgrep -f '/steam.sh([[:space:]]|$)'" "$RESTART_SH" \
+    || grep -Fq "pgrep -f 'srt-logger'" "$RESTART_SH"; then
+  echo "FAIL: helper still blocks on steam.sh or srt-logger" >&2
   exit 1
-}
-grep -Fq "pgrep -f 'srt-logger'" "$RESTART_SH" || {
-  echo "FAIL: helper relaunches before the previous Steam logger exits" >&2
+fi
+if grep -q '^sleep 12$' "$RESTART_SH"; then
+  echo "FAIL: helper still has hardcoded 12s dead sleep" >&2
   exit 1
-}
-grep -q '^sleep 12$' "$RESTART_SH" || {
-  echo "FAIL: account logoff state is not given time to settle before relaunch" >&2
-  exit 1
-}
-grep -q '^cd "$HOME" || exit 1$' "$RESTART_SH" || {
+fi
+grep -q 'cd "$HOME" || return 1' "$RESTART_SH" || {
   echo "FAIL: Steam relaunch inherits Lumen's working directory" >&2
   exit 1
 }

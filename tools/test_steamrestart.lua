@@ -14,14 +14,19 @@ assert_true(ok, "steamrestart module loads")
 -- the process tree that originated the RPC.
 do
   local command = steamrestart.build_command("/tmp/Lumen test/restart_steam.sh")
+  assert_true(command:find("systemd-run --user --collect --quiet", 1, true) ~= nil,
+    "restart helper escapes Steam's systemd cgroup when a user bus exists")
   assert_true(command:find("nohup bash", 1, true) ~= nil,
-    "restart helper is detached")
+    "restart helper has a detached nohup fallback")
   assert_true(command:find("setsid", 1, true) == nil,
     "restart helper preserves the graphical session")
   assert_true(command:find("'/tmp/Lumen test/restart_steam.sh'", 1, true) ~= nil,
     "restart helper path is shell quoted")
   assert_true(command:find(">/dev/null 2>&1 &", 1, true) ~= nil,
-    "restart helper runs in the background")
+    "restart helper fallback runs in the background")
+  local sh_ok = os.execute("sh -n -c " .. "'" .. command:gsub("'", "'\\''") .. "'")
+  assert_true(sh_ok == true or sh_ok == 0,
+    "restart command is valid POSIX /bin/sh syntax")
 end
 
 -- restart() checks the runtime helper before spawning it.
