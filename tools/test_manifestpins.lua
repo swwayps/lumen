@@ -1162,6 +1162,35 @@ do
   check(mp.app_at_pinned_gids(ctx, 3764200) == true,
     "shared: a pinned redist depot listed under SharedDepots cannot block the fix")
 
+  -- Optional language/OS depots listed in a multi-depot .lua are only mounted
+  -- when selected in Steam. Unmounted pins must not stall the fix, while any
+  -- mounted pinned depot on the wrong gid must still reject the build.
+  local lang_body = shared_body:gsub('(  3764200:\n    locked: true\n    depots:\n)',
+    '%1      3764202: "2222222222222222222"\n      3764203: "3333333333333333333"\n      3764205: "5555555555555555555"\n', 1)
+  local lang_write = assert(io.open(cfg, "wb"))
+  lang_write:write(lang_body); lang_write:close()
+  check(mp.app_at_pinned_gids(ctx, 3764200) == true,
+    "optional depots: unmounted language pins do not block a matching mounted build")
+
+  local mismatch_dlc_acf = assert(io.open(root .. "/steamapps/appmanifest_3764200.acf", "wb"))
+  mismatch_dlc_acf:write('"AppState"\n{\n"InstalledDepots"\n{\n"3764201"\n{\n'
+    .. '"manifest" "9166256367562763038"\n}\n"3764205"\n{\n'
+    .. '"manifest" "9999999999999999999"\n}\n}\n}\n'); mismatch_dlc_acf:close()
+  check(mp.app_at_pinned_gids(ctx, 3764200) == false,
+    "optional depots: a mounted pinned DLC depot on the wrong gid still blocks")
+
+  local mismatch_base_acf = assert(io.open(root .. "/steamapps/appmanifest_3764200.acf", "wb"))
+  mismatch_base_acf:write('"AppState"\n{\n"InstalledDepots"\n{\n"3764201"\n{\n'
+    .. '"manifest" "1111111111111111111"\n}\n}\n}\n'); mismatch_base_acf:close()
+  check(mp.app_at_pinned_gids(ctx, 3764200) == false,
+    "optional depots: a mounted base depot on the wrong gid still blocks")
+
+  -- Restore matching ACF before the shared-only degenerate check below.
+  local restore_acf = assert(io.open(root .. "/steamapps/appmanifest_3764200.acf", "wb"))
+  restore_acf:write('"AppState"\n{\n"InstalledDepots"\n{\n"3764201"\n{\n'
+    .. '"manifest" "9166256367562763038"\n}\n}\n"SharedDepots"\n{\n'
+    .. '"228989" "228980"\n}\n}\n'); restore_acf:close()
+
   -- Degenerate case: pins that carry no game depot at all say nothing about the
   -- installed build, so they must not be read as a satisfied build lock.
   local only_shared = shared_body:gsub(

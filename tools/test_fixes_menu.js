@@ -14,7 +14,7 @@ const MENU_DIR = path.join(__dirname, "..", "lua", "menu");
 const PARTS = [
   "01-core.js", "02-i18n.js", "03-styles.js", "04-overlay-helpers.js",
   "05-config-tab.js", "06-updates-helpers.js", "07-updates-tab.js",
-  "08-about-tab.js", "09-luatools-account.js", "09-overlay.js",
+  "08-about-tab.js", "09-ryuu-account.js", "09-luatools-account.js", "09-overlay.js",
   "10-auto-fix-status.js", "10-fixes-menu.js", "12-cloud-tab.js",
   "13-sls-check.js", "11-menubar.js",
 ];
@@ -50,6 +50,8 @@ function eq(name, got, want) {
 
 const appId = win.__lumenFixesAppIdFromImgs;
 const pickGear = win.__lumenFixesPickGear;
+const routeAllows = win.__lumenFixesRouteAllowsEntry;
+const pickActionRowGear = win.__lumenFixesPickActionRowGear;
 const resolveName = win.__lumenFixesResolveName;
 const allowed = win.__lumenFixesAppAllowed;
 const authExpired = win.__lumenFixesAuthExpired;
@@ -96,10 +98,43 @@ eq("appid: empty -> null", appId([]), null);
 
 // ── gear pick ───────────────────────────────────────────────────────────────
 // gear, info, heart sit left→right; the gear is the smallest x.
-const G = { id: "gear" }, H = { id: "heart" };
+const G = { id: "gear" }, I = { id: "info" }, H = { id: "heart" };
 eq("gear: leftmost of cluster", pickGear([{ el: H, x: 1216 }, { el: G, x: 1132 }]).el, G);
 eq("gear: single candidate", pickGear([{ el: G, x: 1132 }]).el, G);
 eq("gear: empty -> null", pickGear([]), null);
+
+// ── route + Downloads-page guards ───────────────────────────────────────────
+eq("route: desktop game details allowed", routeAllows("/library/app/2840770"), true);
+eq("route: desktop game details with trailing slash allowed", routeAllows("/library/app/2840770/"), true);
+eq("route: gamepad game details allowed", routeAllows("/routes/library/app/2840770"), true);
+eq("route: Downloads page rejected", routeAllows("/library/downloads"), false);
+eq("route: short /downloads route rejected", routeAllows("/downloads"), false);
+eq("route: gamepad Downloads page rejected", routeAllows("/routes/library/downloads"), false);
+eq("route: Library Home rejected", routeAllows("/library/home"), false);
+eq("route: game achievements subpage rejected", routeAllows("/library/app/2840770/achievements"), false);
+eq("route: empty/unavailable pathname falls back to DOM guard", routeAllows(""), true);
+
+// Downloads page regression: a lone top-right settings gear (y=95) above an
+// "Up Next" queue row that has two icon buttons (y=355) must NEVER fall down
+// and anchor inside the Up Next row.
+eq("action row: Downloads lone top gear + Up Next pair -> null", pickActionRowGear([
+  { el: { id: "dl-gear" }, x: 1230, y: 95, right: 1262 },
+  { el: { id: "dl-pause" }, x: 1230, y: 225, right: 1262 },
+  { el: { id: "upnext-dl" }, x: 1210, y: 355, right: 1242 },
+  { el: { id: "upnext-rm" }, x: 1166, y: 355, right: 1198 },
+]), null);
+// Scattered unrelated buttons on the topmost row (>64px apart) are not a cluster.
+eq("action row: widely separated top buttons -> null", pickActionRowGear([
+  { el: { id: "left-ish" }, x: 700, y: 300, right: 732 },
+  { el: { id: "far-right" }, x: 1220, y: 300, right: 1252 },
+]), null);
+// Real game-details action row: tightly clustered gear + info + heart on top.
+eq("action row: real game details cluster picks leftmost gear", pickActionRowGear([
+  { el: H, x: 1220, y: 300, right: 1252 },
+  { el: I, x: 1178, y: 300, right: 1210 },
+  { el: G, x: 1136, y: 300, right: 1168 },
+  { el: { id: "lower" }, x: 1180, y: 520, right: 1212 },
+]).el, G);
 
 // ── banner name ───────────────────────────────────────────────────────────────
 // Show a trusted name only; nothing (not "Unknown Game") when not installed.
@@ -689,6 +724,44 @@ async function runFixesMenuRenderTests() {
   signedOut.tiles()[0].click();
   eq("signed-out menu: clicking LuaTools Fixes opens lua.tools account login",
     signedOut.getAccountOpened(), 1);
+
+  // 3) Manifest-pinned fix on an installed game on a different build:
+  //    StartLuaToolsFix defers extraction, queues auto-apply, and prompts
+  //    Steam file validation instead of polling extraction immediately.
+  const deferred = createHarness((fn) => {
+    if (fn === "LumenFixesContext") {
+      return { success: true, isInstalled: true, installPath: "/games/Avatar", gameName: "Avatar", runsUnderProton: true };
+    }
+    if (fn === "CheckForFixes") {
+      return {
+        success: true,
+        luaToolsFixes: {
+          authConfigured: true,
+          recommended: { id: "fix-pin", category: "bypass" },
+          fixes: [{ id: "fix-pin", category: "bypass", title: "voices38", hasFix: true, hasManifest: true }],
+        },
+      };
+    }
+    if (fn === "StartLuaToolsFix") {
+      return { success: true, deferred: true, needsValidation: true, autoApplyQueued: true, fixId: "fix-pin" };
+    }
+    if (fn === "__lumenValidateApp") return { success: true };
+    return { success: true };
+  });
+  deferred.open();
+  await flush();
+  deferred.tiles()[0].click();
+  await flush();
+  const footBtns = deferred.body.querySelectorAll(".lumen-fx-btn");
+  eq("deferred build-pin fix: shows Not now + Validate now actions without polling",
+    footBtns.length === 2
+      && footBtns[0].textContent === "Not now"
+      && footBtns[1].textContent === "Validate now"
+      && !deferred.rpcCalls.some((c) => c.fn === "GetApplyFixStatus"), true);
+  footBtns[1].click();
+  await flush();
+  eq("deferred build-pin fix: clicking Validate now invokes __lumenValidateApp",
+    deferred.rpcCalls.some((c) => c.fn === "__lumenValidateApp" && c.args.appid === 322330), true);
 }
 
 runFixesMenuRenderTests().then(() => {

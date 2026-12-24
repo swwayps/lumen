@@ -115,6 +115,49 @@
     return best;
   }
 
+  // Only allow the library-page Fixes Menu on a game's own details route
+  // (/library/app/<id>, or /routes/library/app/<id> in Gamepad UI). Other
+  // library views — notably /library/downloads, which renders the active
+  // download's hero image + queue controls — must never host the entry.
+  // Returns true when pathname is unavailable (older Steam or isolated DOM
+  // tests) so the DOM guards below still decide safely.
+  function fixesRouteAllowsEntry(pathname) {
+    if (typeof pathname !== "string" || !pathname) return true;
+    var p = pathname.toLowerCase().replace(/[?#].*$/, "").replace(/\/+$/, "");
+    if (!p) return true;
+    return /^(?:\/routes)?\/library\/app\/\d+$/.test(p);
+  }
+
+  // Pick the Manage gear from right-side icon candidates { el, x, y, right }.
+  // Only inspects the TOPMOST visible row: on the Downloads page, a lone
+  // top-right settings gear sits above the Up Next queue rows (which can hold
+  // two action icons on one line). Falling through to lower rows anchored the
+  // entry inside Up Next. Also require the icons to form a tight horizontal
+  // cluster (<= 64px apart) rather than unrelated controls across a wide row.
+  function fixesPickActionRowGear(cands) {
+    if (!cands || cands.length < 2) return null;
+    var sorted = cands.slice().sort(function (a, b) { return a.y - b.y; });
+    var y0 = sorted[0].y;
+    var row = [];
+    for (var i = 0; i < sorted.length; i++) {
+      if (Math.abs(sorted[i].y - y0) < 28) row.push(sorted[i]);
+    }
+    if (row.length < 2) return null;
+    row.sort(function (a, b) { return a.x - b.x; });
+    var cluster = [row[row.length - 1]];
+    for (var j = row.length - 2; j >= 0; j--) {
+      var next = cluster[0];
+      var rightEdge = typeof row[j].right === "number" ? row[j].right : (row[j].x + 36);
+      if (next.x - rightEdge <= 64) {
+        cluster.unshift(row[j]);
+      } else {
+        break;
+      }
+    }
+    if (cluster.length < 2) return null;
+    return fixesPickGear(cluster);
+  }
+
   // The banner game name. We only ever show a name we can trust: the installed
   // game's appmanifest name (ctx.gameName), or a real name from CheckForFixes.
   // When the title isn't installed we show NOTHING rather than an "Unknown
@@ -221,6 +264,8 @@
   try {
     window.__lumenFixesAppIdFromImgs = fixesAppIdFromImgs;
     window.__lumenFixesPickGear = fixesPickGear;
+    window.__lumenFixesRouteAllowsEntry = fixesRouteAllowsEntry;
+    window.__lumenFixesPickActionRowGear = fixesPickActionRowGear;
     window.__lumenFixesResolveName = fixesResolveName;
     window.__lumenFixesAppAllowed = fixesAppAllowed;
     window.__lumenFixesAuthExpired = fixesAuthExpired;
@@ -545,13 +590,25 @@
     return !isClippedByAncestor(el);
   }
 
+  function currentFixesRoutePathname() {
+    if (typeof getMainWindowRoute === "function") {
+      var route = getMainWindowRoute();
+      if (route && typeof route.pathname === "string" && route.pathname) {
+        return route.pathname;
+      }
+    }
+    var lp = (typeof location !== "undefined" && typeof location.pathname === "string")
+      ? location.pathname : "";
+    if (/^\/(?:routes\/|library\/|downloads(?:\/|$))/i.test(lp)) return lp;
+    return "";
+  }
+
   // Locate the gear (Manage) button on the live action row. Locale-independent.
   // The game-details action bar groups the gear with the favorite/info icons on
   // the SAME row (gear + at least one sibling), whereas other pages that also
   // show a hero + a lone top-right gear (notably the Downloads page while a
-  // download is active) have a single icon there. So we only anchor when the
-  // topmost visible icon cluster has >= 2 buttons, then take its leftmost (the
-  // gear). This keeps the entry off the Downloads page.
+  // download is active) have a single icon at the top. Only inspect the topmost
+  // visible icon row and require a tight horizontal cluster of >= 2 buttons.
   function findGearAnchor() {
     var iw = window.innerWidth || 1280;
     var nodes = document.querySelectorAll('[role="button"]');
@@ -564,22 +621,10 @@
       if (r.left < iw * 0.5) continue;     // right side of the window only
       if (!el.querySelector(":scope > svg")) continue;
       if (!fixesVisible(el)) continue;     // skip hidden duplicate action bars
-      cands.push({ el: el, x: r.left, y: r.top });
+      cands.push({ el: el, x: r.left, y: r.top, right: r.right });
     }
-    if (!cands.length) return null;
-    cands.sort(function (a, b) { return a.y - b.y; });
-    for (var j = 0; j < cands.length; j++) {
-      var y0 = cands[j].y;
-      var row = [];
-      for (var k = 0; k < cands.length; k++) {
-        if (Math.abs(cands[k].y - y0) < 28) row.push(cands[k]);
-      }
-      if (row.length >= 2) {
-        var pick = fixesPickGear(row);
-        return pick ? pick.el : null;
-      }
-    }
-    return null;       // a lone top gear (Downloads page) is NOT the game action bar
+    var pick = fixesPickActionRowGear(cands);
+    return pick ? pick.el : null;
   }
 
   function makeFixesButton() {
@@ -857,6 +902,7 @@
       try {
         syncFixesThemePalette(false);
         if (window.__lumenFixesMenuEnabled === false) { removeFixesButton(); return; }
+        if (!fixesRouteAllowsEntry(currentFixesRoutePathname())) { removeFixesButton(); return; }
         if (!document.querySelector(FX_HERO_SELECTOR)) { removeFixesButton(); return; }
         // Only for games added via LuaTools (present in the fetched added-set).
         if (!fixesAppAllowed(currentFixesAppId(), fxAddedApps)) { removeFixesButton(); return; }
@@ -1363,6 +1409,40 @@
     }).catch(function () { fxFailProgress(win, S.applyErr); });
   }
 
+  function fxShowValidateBuild(win, appid, autoApplyQueued) {
+    var S = fxStrings();
+    if (typeof invalidateGameUpdatesCache === "function") {
+      try { invalidateGameUpdatesCache(); } catch (e) {}
+    }
+    var msg = win.querySelector("#lumen-fx-pmsg");
+    if (msg) {
+      msg.textContent = autoApplyQueued ? S.validateBuildBody : S.validateBuildManifestOnly;
+    }
+    var barWrap = win.querySelector(".lumen-fx-pbar");
+    if (barWrap) barWrap.remove();
+    var f = win.querySelector(".lumen-fx-foot");
+    if (f) f.remove();
+    f = document.createElement("div");
+    f.className = "lumen-fx-foot";
+    var later = document.createElement("a");
+    later.href = "#";
+    later.className = "lumen-fx-btn secondary";
+    later.textContent = S.validateLater;
+    later.addEventListener("click", function (e) { e.preventDefault(); fxClose(); });
+    var now = document.createElement("a");
+    now.href = "#";
+    now.className = "lumen-fx-btn";
+    now.textContent = S.validateNow;
+    now.addEventListener("click", function (e) {
+      e.preventDefault();
+      call("__lumenValidateApp", { appid: appid }).catch(function () {});
+      fxClose();
+    });
+    f.appendChild(later);
+    f.appendChild(now);
+    win.appendChild(f);
+  }
+
   function fxApplyLuaTools(appid, fixId, fixType, ctx, win) {
     var S = fxStrings();
     if (!ctx.installPath) { fxAlert(S.notInstalled); return; }
@@ -1375,7 +1455,14 @@
       gameName: ctx.gameName || "", contentScriptQuery: "",
     }).then(function (res) {
       var p = fxParse(res);
+      if (p && p.success && (p.needsValidation || p.deferred)) {
+        fxShowValidateBuild(win, appid, p.autoApplyQueued === true);
+        return;
+      }
       if (p && p.success) {
+        if (typeof invalidateGameUpdatesCache === "function") {
+          try { invalidateGameUpdatesCache(); } catch (e) {}
+        }
         fxPoll(appid, null, fixType, ctx, win, fixId);
         return;
       }

@@ -2695,6 +2695,11 @@ end
 -- InstalledDepots, so requiring them here left a queued fix waiting forever on
 -- a fully installed game. They also carry no game build, so they say nothing
 -- about whether the recommended build is the one on disk.
+--
+-- Optional language/OS depots listed in a multi-depot .lua are likewise skipped
+-- when absent from InstalledDepots (Steam only mounts the depots for the user's
+-- chosen language/OS). Every mounted pinned depot must match its exact gid, and
+-- at least one non-shared pinned depot must be mounted.
 function mp.app_at_pinned_gids(ctx, appid)
   ctx = ctx or mp.default_ctx()
   appid = positive_id(appid)
@@ -2705,14 +2710,17 @@ function mp.app_at_pinned_gids(ctx, appid)
   if type(app_pins) ~= "table" or type(app_pins.depots) ~= "table"
       or next(app_pins.depots) == nil then return false end
   local installed = installed_gids(ctx.steam_root, appid)
-  local checked = 0
+  local matched = 0
   for depot, gid in pairs(app_pins.depots) do
     if not mp.is_shared_depot(depot) then
-      checked = checked + 1
-      if installed[depot] ~= tostring(gid) then return false end
+      local have = installed[depot]
+      if have ~= nil then
+        if have ~= tostring(gid) then return false end
+        matched = matched + 1
+      end
     end
   end
-  return checked > 0
+  return matched > 0
 end
 
 -- Whether the recommended automatic fix may apply on the currently installed

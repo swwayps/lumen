@@ -329,6 +329,10 @@
         launchHintBody: "Right-click the game \u2192 Properties \u2192 General, then paste the line below into Launch Options.",
         launchHintCopy: "Copy",
         launchHintCopied: "Copied!",
+        validateBuildBody: "This fix requires a specific game build. The required build has been pinned \u2014 verify the game files in Steam to download the delta update, and the fix will be applied automatically once it finishes.",
+        validateBuildManifestOnly: "This manifest pins a specific game build. Verify the game files in Steam to download the delta update for the required build.",
+        validateNow: "Validate now",
+        validateLater: "Not now",
       },
       plugin: {
         title: "Plugin",
@@ -764,6 +768,10 @@
         launchHintBody: "Clique com o botão direito no jogo \u2192 Propriedades \u2192 Geral, depois cole a linha abaixo nas Opções de Inicialização.",
         launchHintCopy: "Copiar",
         launchHintCopied: "Copiado!",
+        validateBuildBody: "Esta correção exige uma versão específica do jogo. A versão necessária foi fixada \u2014 verifique os arquivos do jogo na Steam para baixar a atualização delta, e a correção será aplicada automaticamente assim que terminar.",
+        validateBuildManifestOnly: "Este manifesto fixa uma versão específica do jogo. Verifique os arquivos do jogo na Steam para baixar a atualização delta da versão necessária.",
+        validateNow: "Validar agora",
+        validateLater: "Agora não",
       },
       plugin: {
         title: "Plugin",
