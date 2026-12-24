@@ -19,6 +19,7 @@ local nonce = require("nonce")
 local peerauth = require("peerauth")
 local steamoauth = require("steamoauth")
 local luatoolslogin = require("luatoolslogin")
+local ryuulogin = require("ryuulogin")
 
 local injector = {}
 
@@ -1255,6 +1256,23 @@ function Conn:_dispatch_binding_req(req)
   elseif req.fn == "__lumenLuaToolsLoginClose" then
     local closed = 0
     if self.manager then closed = self.manager:lua_tools_login_close() or 0 end
+    result = '{"ok":true,"closed":' .. tostring(closed) .. '}'
+  elseif req.fn == "__lumenRyuuLoginOpen" then
+    local ok_open, reason = false, "no_shell"
+    if self.manager then
+      ok_open, reason = self.manager:ryuu_login_open()
+    end
+    result = ok_open and '{"ok":true}'
+      or ('{"ok":false,"reason":' .. json.encode(tostring(reason or "invalid_url")) .. '}')
+  elseif req.fn == "__lumenRyuuLoginPoll" then
+    local poll_res = { ok = false, status = "error", error = "no_shell" }
+    if self.manager then
+      poll_res = self.manager:ryuu_login_poll(self.registry)
+    end
+    result = json.encode(poll_res)
+  elseif req.fn == "__lumenRyuuLoginClose" then
+    local closed = 0
+    if self.manager then closed = self.manager:ryuu_login_close() or 0 end
     result = '{"ok":true,"closed":' .. tostring(closed) .. '}'
   elseif req.fn == "__lumenClearDiscordSession" then
     local cookies, origins = 0, 0
@@ -2621,6 +2639,86 @@ function State:lua_tools_login_close()
     end
   end
   return closed
+end
+
+function State:clear_ryuu_browser_session()
+  local shared = self:_shared_ws()
+  if not shared then return 0, 0 end
+  local port = verified_cef_port()
+  if not port then return 0, 0 end
+  local cookie_result = cdpreq.request(port, shared, "Network.getCookies",
+    { urls = ryuulogin.COOKIE_URLS })
+  local deleted = 0
+  for _, params in ipairs(ryuulogin.cookie_deletions(cookie_result)) do
+    if cdpreq.request(port, shared, "Network.deleteCookies", params) then
+      deleted = deleted + 1
+    end
+  end
+  local cleared = 0
+  for _, origin in ipairs(ryuulogin.storage_origins()) do
+    if cdpreq.request(port, shared, "Storage.clearDataForOrigin", {
+        origin = origin, storageTypes = "all",
+      }) then
+      cleared = cleared + 1
+    end
+  end
+  return deleted, cleared
+end
+
+function State:ryuu_login_open()
+  local url = ryuulogin.safe_auth_url(ryuulogin.LOGIN_URL)
+  if not url then return false, "invalid_url" end
+  self:clear_ryuu_browser_session()
+  self._ryuu_last_checked_cookie = nil
+  return self:_open_internal_oauth(url, "ryuu")
+end
+
+function State:ryuu_login_close()
+  self._ryuu_last_checked_cookie = nil
+  local port = verified_cef_port()
+  local closed = 0
+  if port then
+    for _, target in ipairs(ryuulogin.login_windows(list_all_targets())) do
+      if cdpreq.request(port, target.webSocketDebuggerUrl, "Page.close", {}) then
+        closed = closed + 1
+      end
+    end
+  end
+  self:clear_ryuu_browser_session()
+  return closed
+end
+
+function State:ryuu_login_poll(registry)
+  local shared = self:_shared_ws()
+  if not shared then return { ok = false, status = "error", error = "no_shell" } end
+  local port = verified_cef_port()
+  if not port then return { ok = false, status = "error", error = "no_shell" } end
+  local cookie_result = cdpreq.request(port, shared, "Network.getCookies",
+    { urls = ryuulogin.COOKIE_URLS })
+  local session_cookie = ryuulogin.extract_session_cookie(cookie_result)
+  if not session_cookie then
+    return { ok = true, status = "waiting" }
+  end
+  local landed = ryuulogin.has_landed_on_home(list_all_targets())
+  if session_cookie == self._ryuu_last_checked_cookie and not landed then
+    return { ok = true, status = "waiting" }
+  end
+  -- Hand the HttpOnly session cookie straight to the plugin backend in Lua so
+  -- the raw cookie never enters Steam's UI JavaScript heap.
+  local raw = injector.dispatch_method(registry, "AdoptRyuuSession", { session = session_cookie })
+  local ok_dec, decoded = pcall(json.decode, raw)
+  if ok_dec and type(decoded) == "table" and decoded.success == true and decoded.configured == true then
+    self:ryuu_login_close()
+    return {
+      ok = true,
+      status = "done",
+      configured = true,
+      account = decoded.account,
+      quota = decoded.quota,
+    }
+  end
+  self._ryuu_last_checked_cookie = session_cookie
+  return { ok = true, status = "waiting" }
 end
 
 -- Remove Discord state from Steam's CEF only. Cookies are enumerated first and

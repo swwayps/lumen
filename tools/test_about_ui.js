@@ -178,10 +178,22 @@ async function main() {
   window.__aboutTest.renderAbout(body);
   await tick(); await tick();
 
+  if (byClass(body, "lumen-about-intro").length !== 0) {
+    throw new Error("About tab must omit the legacy intro paragraph");
+  }
+  const topCredit = body.childNodes[0];
+  if (!topCredit || !topCredit.classList.contains("lumen-about-credit")
+      || topCredit.textContent !== "by SWay") {
+    throw new Error("About tab must place 'by SWay' in the top description slot");
+  }
+
   const sls = rowNamed(body, "slsteam-moon");
   const plugin = rowNamed(body, "LuaTools plugin");
   const lumen = rowNamed(body, "Lumen");
   if (!sls || !plugin || !lumen) throw new Error("component rows were not rendered");
+  if (rowNamed(body, "cloudredirect-moon")) {
+    throw new Error("cloudredirect-moon must stay hidden when CloudRedirect is not installed");
+  }
 
   for (const row of [sls, plugin, lumen]) {
     const indicator = byClass(row, "lumen-channel")[0];
@@ -195,9 +207,9 @@ async function main() {
   const cards = byClass(body, "lumen-about-act");
   if (cards.length !== 3
       || !cards[0].textContent.includes("Update channel")
-      || !cards[1].textContent.includes("Uninstall")
-      || !cards[2].textContent.includes("Updates")) {
-    throw new Error("About actions must render Update channel, Uninstall, and Updates in order");
+      || !cards[1].textContent.includes("Updates")
+      || !cards[2].textContent.includes("Uninstall")) {
+    throw new Error("About actions must render Update channel, Updates, and Uninstall in order");
   }
 
   const selectors = byClass(body, "lumen-channel").filter(
@@ -242,7 +254,7 @@ async function main() {
     throw new Error("choosing Beta must persist one global channel");
   }
 
-  const update = byClass(cards[2], "lumen-about-btn")[0];
+  const update = byClass(cards[1], "lumen-about-btn")[0];
   update.click();
   await tick();
   if (calls.some((c) => c.fn === "UpdateAll")) {
@@ -282,7 +294,7 @@ async function main() {
   await tick(); await tick();
 
   // Feature 3: Red Uninstall card -> confirm modal -> UninstallAll + fallback modal.
-  const uninstallBtn = byClass(cards[1], "lumen-about-btn")[0];
+  const uninstallBtn = byClass(cards[2], "lumen-about-btn")[0];
   if (!uninstallBtn || !uninstallBtn.classList.contains("danger")) {
     throw new Error("Uninstall button must use the red danger variant");
   }
@@ -473,6 +485,63 @@ async function main() {
     }
     if (fetchCount < 3) {
       throw new Error("Warm-cached About tab should still revalidate in the background");
+    }
+  }
+
+  // Feature 5: cloudredirect-moon renders right after Lumen only when installed.
+  {
+    const crBody = new El("div");
+    const crDoc = {
+      body: new El("body"), documentElement: new El("html"),
+      createElement: (tag) => new El(tag),
+    };
+    const crWin = {
+      __lumenCloud: true,
+      __call(fn) {
+        if (fn === "GetAboutVersions") {
+          return Promise.resolve(JSON.stringify({
+            success: true,
+            betaAvailable: false,
+            channel: "stable",
+            components: [
+              { key: "slsteam_moon", name: "slsteam-moon", installed: "v3.2", latest: "v3.2", state: "current", channel: "stable", betaAvailable: false },
+              { key: "plugin", name: "LuaTools plugin", installed: "v3.2", latest: "v3.2", state: "current", channel: "stable", betaAvailable: false },
+              { key: "lumen", name: "Lumen", installed: "v3.2", latest: "v3.2", state: "current", channel: "stable", betaAvailable: false },
+              { key: "cloudredirect", name: "cloudredirect-moon", installed: "v2.6.7", latest: "v2.6.7",
+                installedBuild: "18/12/2026", latestBuild: "18/12/2026",
+                installedAsset: "#50be5b066f8e", latestAsset: "#50be5b066f8e",
+                state: "current", channel: "stable", betaAvailable: false },
+            ],
+          }));
+        }
+        return Promise.resolve(JSON.stringify({ success: true }));
+      },
+    };
+    const crSource = [
+      "(function(){",
+      "var I18N = " + JSON.stringify(I18N) + ";",
+      "function pickLang(){return 'en';}",
+      "function log(){}",
+      "function showConfirm(){}",
+      "function call(fn,args){return window.__call(fn,args||{});}",
+      fragment,
+      "window.__aboutTest={renderAbout:renderAbout};",
+      "})();",
+    ].join("\n");
+    vm.runInNewContext(crSource, {
+      window: crWin, document: crDoc, console, Promise, JSON,
+      setTimeout, clearTimeout,
+    }, { filename: "about-cloudredirect.js" });
+    crWin.__aboutTest.renderAbout(crBody);
+    await tick(); await tick();
+
+    const rows = byClass(crBody, "lumen-about-ver");
+    const names = rows.map((r) => byClass(r, "nm")[0].textContent);
+    if (names.join(",") !== "slsteam-moon,LuaTools plugin,Lumen,cloudredirect-moon") {
+      throw new Error("Expected cloudredirect-moon immediately after Lumen, got: " + names.join(","));
+    }
+    if (!rows[3].textContent.includes("v2.6.7") || !rows[3].textContent.includes("up to date")) {
+      throw new Error("cloudredirect-moon row must display its version and status");
     }
   }
 

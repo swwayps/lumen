@@ -8,9 +8,30 @@
   var _moonPillCopyTimer = null;
   var _moonPillBootStarted = false;
   var _moonPillUpdates = false;
+  var _moonPillSlsMissing = false;
+  var _slsWarnModalOpenedOnce = false;
   var MOON_PILL_MESSAGE_MS = 5000;
   var MOON_PILL_COLLAPSE_MS = 280;
   var MOON_PILL_IDLE_LABEL = "Lumen"; // brand name, never translated
+  var SLS_WARN_TRIANGLE_SVG = '<svg viewBox="0 0 16 16" width="13" height="13" aria-hidden="true">'
+    + '<path d="M8.87 1.85a1 1 0 0 0-1.74 0L1.14 12.5A1 1 0 0 0 2 14h12a1 1 0 0 0 .86-1.5L8.87 1.85Z" fill="#f5a623"/>'
+    + '<rect x="7.25" y="5.5" width="1.5" height="4.2" rx="0.75" fill="#1b1d22"/>'
+    + '<circle cx="8" cy="11.4" r="0.9" fill="#1b1d22"/>'
+    + '</svg>';
+
+  function slsPillLabel() {
+    if (typeof slsStrings === "function") {
+      var S = slsStrings();
+      if (S && S.pillLabel) return S.pillLabel;
+    }
+    return "slsteam-moon is not loaded";
+  }
+
+  function setMoonPillSlsMissing(missing) {
+    _moonPillSlsMissing = !!missing;
+    try { window.__lumenSlsLoaded = !missing; } catch (e) {}
+    renderAutoFixPill();
+  }
 
   function autoFixCopy() {
     if (typeof autoFixStrings === "function") return autoFixStrings();
@@ -158,6 +179,28 @@
     if (!button) return;
     var copy = button.__autoFixCopy;
     if (!copy) return;
+    if (_moonPillSlsMissing) {
+      if (_moonPillCopyTimer) {
+        clearTimeout(_moonPillCopyTimer);
+        _moonPillCopyTimer = null;
+      }
+      var warnLabel = slsPillLabel();
+      copy.textContent = "";
+      var icon = document.createElement("span");
+      icon.className = "lumen-sls-pill-warn";
+      icon.setAttribute("aria-hidden", "true");
+      icon.innerHTML = SLS_WARN_TRIANGLE_SVG;
+      var text = document.createElement("span");
+      text.textContent = warnLabel;
+      copy.appendChild(icon);
+      copy.appendChild(text);
+      button.classList.add("lumen-sls-missing");
+      button.classList.add("lumen-auto-fix-active");
+      button.title = warnLabel;
+      button.setAttribute("aria-label", warnLabel);
+      return;
+    }
+    button.classList.remove("lumen-sls-missing");
     var S = autoFixCopy();
     var job = _autoFixPillJob;
     if (!job) {
@@ -214,9 +257,26 @@
   }
 
   function handleMoonButtonClick(event) {
+    var target = event && event.target;
     if (event) {
       if (typeof event.preventDefault === "function") event.preventDefault();
       if (typeof event.stopPropagation === "function") event.stopPropagation();
+    }
+    if (_moonPillSlsMissing && typeof triggerSlsWarnModal === "function") {
+      var button = document.getElementById(BTN_ID);
+      var clickedCopy = !!(button && button.__autoFixCopy
+        && target && typeof button.__autoFixCopy.contains === "function"
+        && button.__autoFixCopy.contains(target));
+      if (!_slsWarnModalOpenedOnce) {
+        _slsWarnModalOpenedOnce = true;
+        requestOpen();
+        triggerSlsWarnModal();
+        return;
+      }
+      if (clickedCopy) {
+        triggerSlsWarnModal();
+        return;
+      }
     }
     requestOpen();
   }

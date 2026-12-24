@@ -1,21 +1,18 @@
-// LM-FRAGMENT "slsteam-moon not loaded" warning modal + one-shot boot check
+// LM-FRAGMENT "slsteam-moon not loaded" menubar state + diagnostic modal
 // LM-FRAGMENT source fragment of lumen_menu, assembled in order into ONE IIFE
 // LM-FRAGMENT by boot.lua (read_menu_js). Not a standalone module. See 01-core.js.
 
-  // ── "slsteam-moon didn't load" warning ───────────────────────────────────────
+  // ── "slsteam-moon is not loaded" warning ─────────────────────────────────────
   // The moment the moon button anchors in the main client shell (Steam finished
   // loading), ask the backend whether SLSsteam.so is actually mapped into the
-  // running Steam client. If it isn't, this session is UN-injected: LuaTools
-  // games show a "Buy" button and won't install/launch. We surface a one-shot
-  // modal offering an auto-fix (reinstall latest slsteam-moon + repair the
-  // *steam*.desktop launchers + relaunch Steam injected). If slsteam-moon IS
-  // loaded, we stay silent and boot proceeds normally.
-  //
-  // Shown once per session (window.__lumenSlsWarned) and only from the shell
-  // branch of the menubar bootstrap (never the store/community web views).
+  // running Steam client. If it isn't, the menubar pill switches to a persistent
+  // red warning state ("slsteam-moon is not loaded" with an amber warning icon).
+  // Clicking the pill opens Lumen Settings (with the slsteam-moon options locked)
+  // and surfaces this modal explaining how to verify the Steam shortcut and
+  // offering a one-click Diagnose button to collect logs for a GitHub Issue.
 
-  // A small acknowledgement modal (title + pre-wrapped body + one OK button),
-  // reusing the shared confirm-modal styling.
+  var SLS_ISSUES_URL = "https://github.com/swwayps/luatools-moon/issues";
+
   function slsAck(title, body, okLabel) {
     injectStyles();
     var back = document.createElement("div");
@@ -33,6 +30,7 @@
     row.className = "mrow";
     var close = function () { if (back.parentNode) back.remove(); };
     var ok = document.createElement("button");
+    ok.type = "button";
     ok.className = "lumen-mbtn primary";
     ok.textContent = okLabel || "OK";
     ok.addEventListener("click", function (e) { e.stopPropagation(); close(); });
@@ -43,11 +41,10 @@
     (document.body || document.documentElement).appendChild(back);
   }
 
-  // Kick off the auto-fix: the backend opens a terminal running autofix.sh. On
-  // success show the "running" note; on failure show the manual command / error.
-  function runSlsAutofix() {
+  // Kick off diagnostics: the backend opens a terminal running diagnose.sh.
+  function runSlsDiagnose() {
     var S = slsStrings();
-    call("RunSlsAutofix", {})
+    call("RunSlsDiagnose", {})
       .then(function (res) {
         var r = JSON.parse(res);
         if (r && r.success) {
@@ -63,11 +60,15 @@
       });
   }
 
-  // The warning modal itself: title, two body paragraphs, and two buttons —
-  // "Ignore" (dismiss) and the primary "Auto-fix".
+  function triggerSlsWarnModal() {
+    call("__lumenSlsWarn", {}).catch(function () {
+      showSlsWarn();
+    });
+  }
+
+  // The warning modal itself: warning title, guidance with the Steam wrapper
+  // path + GitHub Issues link, and two buttons — "Close" and "Diagnose".
   function showSlsWarn() {
-    // Only ever one warning at a time (the injector may broadcast to the on-top
-    // context; guard so a re-broadcast can't stack modals).
     if (document.getElementById("lumen-sls-warn")) return;
     var S = slsStrings();
     injectStyles();
@@ -78,48 +79,101 @@
     card.className = "lumen-modal";
 
     var t = document.createElement("div");
-    t.className = "mt";
-    t.textContent = S.title;
+    t.className = "mt lumen-sls-modal-title";
+    if (typeof SLS_WARN_TRIANGLE_SVG === "string") {
+      var tIcon = document.createElement("span");
+      tIcon.className = "lumen-sls-pill-warn";
+      tIcon.setAttribute("aria-hidden", "true");
+      tIcon.innerHTML = SLS_WARN_TRIANGLE_SVG;
+      t.appendChild(tIcon);
+    }
+    var tText = document.createElement("span");
+    tText.textContent = S.title;
+    t.appendChild(tText);
 
     var b1 = document.createElement("div");
     b1.className = "mb";
     b1.style.marginBottom = "10px";
     b1.textContent = S.body1;
+
     var b2 = document.createElement("div");
     b2.className = "mb";
-    b2.textContent = S.body2;
+    b2.style.marginBottom = "10px";
+    var p2a = document.createElement("span");
+    p2a.textContent = S.body2Prefix || "Make sure the shortcut you used to launch Steam points to ";
+    var pathCode = document.createElement("code");
+    pathCode.className = "lumen-sls-path";
+    pathCode.textContent = S.wrapperPath || "~/.local/share/SLSsteam/path/steam";
+    var p2b = document.createElement("span");
+    p2b.textContent = S.body2Suffix || ".";
+    b2.appendChild(p2a);
+    b2.appendChild(pathCode);
+    b2.appendChild(p2b);
+
+    var b3 = document.createElement("div");
+    b3.className = "mb";
+    var p3a = document.createElement("span");
+    p3a.textContent = S.body3Prefix || "If you are still having issues or are not sure how to proceed, please click Diagnose and open an ";
+    var issuesLink = document.createElement("a");
+    issuesLink.className = "lumen-sls-issue-link";
+    issuesLink.href = SLS_ISSUES_URL;
+    issuesLink.target = "_blank";
+    issuesLink.rel = "noopener noreferrer";
+    issuesLink.textContent = S.issuesLinkLabel || "Issue on GitHub";
+    issuesLink.addEventListener("click", function (e) {
+      if (e && typeof e.preventDefault === "function") e.preventDefault();
+      call("__lumenOpenExternalUrl", { url: SLS_ISSUES_URL }).catch(function () {});
+    });
+    var p3b = document.createElement("span");
+    p3b.textContent = S.body3Suffix || " with the generated link.";
+    b3.appendChild(p3a);
+    b3.appendChild(issuesLink);
+    b3.appendChild(p3b);
 
     var row = document.createElement("div");
     row.className = "mrow";
-    var close = function () { if (back.parentNode) back.remove(); };
+    var onKey = function (e) {
+      if (e && e.key === "Escape") {
+        if (typeof e.stopPropagation === "function") e.stopPropagation();
+        close();
+      }
+    };
+    var close = function () {
+      if (typeof document.removeEventListener === "function") {
+        document.removeEventListener("keydown", onKey, true);
+      }
+      if (back.parentNode) back.remove();
+    };
+    if (typeof document.addEventListener === "function") {
+      document.addEventListener("keydown", onKey, true);
+    }
 
-    var ignore = document.createElement("button");
-    ignore.className = "lumen-mbtn";
-    ignore.textContent = S.ignore;
-    ignore.addEventListener("click", function (e) { e.stopPropagation(); close(); });
+    var closeBtn = document.createElement("button");
+    closeBtn.type = "button";
+    closeBtn.className = "lumen-mbtn";
+    closeBtn.textContent = S.close || "Close";
+    closeBtn.addEventListener("click", function (e) { e.stopPropagation(); close(); });
 
-    var fix = document.createElement("button");
-    fix.className = "lumen-mbtn primary";
-    fix.textContent = S.autofix;
-    fix.addEventListener("click", function (e) {
+    var diagnoseBtn = document.createElement("button");
+    diagnoseBtn.type = "button";
+    diagnoseBtn.className = "lumen-mbtn primary";
+    diagnoseBtn.textContent = S.diagnose || "Diagnose";
+    diagnoseBtn.addEventListener("click", function (e) {
       e.stopPropagation();
       close();
-      runSlsAutofix();
+      runSlsDiagnose();
     });
 
     back.addEventListener("click", function (e) { if (e.target === back) close(); });
-    row.appendChild(ignore); row.appendChild(fix);
-    card.appendChild(t); card.appendChild(b1); card.appendChild(b2); card.appendChild(row);
+    row.appendChild(closeBtn); row.appendChild(diagnoseBtn);
+    card.appendChild(t); card.appendChild(b1); card.appendChild(b2); card.appendChild(b3); card.appendChild(row);
     back.appendChild(card);
     (document.body || document.documentElement).appendChild(back);
   }
 
-  // One-shot: ask the backend whether slsteam-moon is loaded; warn if not.
-  // Guarded so re-injection (CDP context recreation) doesn't re-warn. The warn
-  // is BROADCAST (not shown locally) so it renders in whichever view is on top:
-  // the store/community web view composites above the shell, so a shell-local
-  // modal would sit hidden behind it. The injector fires window.__lumenShowSlsWarn
-  // in the on-top context (see State:broadcast_sls_warn).
+  // One-shot on menubar anchor: ask the backend whether slsteam-moon is loaded.
+  // If not loaded, activate the persistent red warning pill (no popup on boot;
+  // clicking the pill opens the diagnostic modal + settings overlay).
   function maybeWarnSlsNotLoaded() {
     if (window.__lumenSlsWarned) return;
     window.__lumenSlsWarned = true;
@@ -127,11 +181,15 @@
       .then(function (res) {
         var r = JSON.parse(res);
         if (r && r.success && r.loaded === false) {
-          call("__lumenSlsWarn", {}).catch(function () {
-            // Broadcast failed — fall back to a local render so the user still
-            // sees it (may be behind the store, but better than nothing).
-            showSlsWarn();
-          });
+          try { window.__lumenSlsLoaded = false; } catch (e) {}
+          if (typeof setMoonPillSlsMissing === "function") {
+            setMoonPillSlsMissing(true);
+          }
+        } else if (r && r.success && r.loaded === true) {
+          try { window.__lumenSlsLoaded = true; } catch (e) {}
+          if (typeof setMoonPillSlsMissing === "function") {
+            setMoonPillSlsMissing(false);
+          }
         }
       })
       .catch(function () {

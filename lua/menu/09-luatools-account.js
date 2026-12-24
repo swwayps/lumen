@@ -53,6 +53,9 @@
       clearingDiscord: "Atualizando…", cleared: "Discord desconectado do navegador do Steam.",
       clearFailed: "Não foi possível limpar o Discord. Feche as páginas do Discord no Steam e tente novamente.",
       logout: "Sair do lua.tools",
+      quotaLeft: "{left} de {limit} downloads restantes hoje",
+      quotaExhausted: "Limite diário atingido ({used}/{limit})",
+      quotaUnlimited: "Downloads ilimitados",
       fixesSearch: "Buscar jogo ou AppID", fixesEmpty: "Nenhum fix encontrado.", all: "Todos",
       previous: "Anterior", next: "Próxima", fixesCount: "fixes", back: "Voltar",
       apply: "Aplicar", reapply: "Reaplicar", applied: "Aplicado", applyingFix: "Aplicando…",
@@ -75,6 +78,9 @@
       clearingDiscord: "Updating…", cleared: "Discord signed out from Steam's browser.",
       clearFailed: "Discord could not be cleared. Close Discord pages in Steam and try again.",
       logout: "Sign out of lua.tools",
+      quotaLeft: "{left} of {limit} downloads left today",
+      quotaExhausted: "Daily limit reached ({used}/{limit})",
+      quotaUnlimited: "Unlimited downloads",
       fixesSearch: "Search game or AppID", fixesEmpty: "No fixes found.", all: "All",
       previous: "Previous", next: "Next", fixesCount: "fixes", back: "Back",
       apply: "Apply", reapply: "Reapply", applied: "Applied", applyingFix: "Applying…",
@@ -275,6 +281,23 @@
     return back;
   }
 
+  function luaToolsFormatQuota(quota, S) {
+    if (!quota || typeof quota !== "object") return "";
+    if (quota.unlimited === true) return S.quotaUnlimited || "";
+    if (typeof quota.dailyLimit !== "number" || quota.dailyLimit <= 0) return "";
+    var remaining = typeof quota.downloadsRemaining === "number"
+      ? Math.max(0, quota.downloadsRemaining)
+      : Math.max(0, quota.dailyLimit - (Number(quota.dailyUsage) || 0));
+    if (remaining <= 0) {
+      return S.quotaExhausted
+        .replace("{used}", String(quota.dailyUsage != null ? quota.dailyUsage : quota.dailyLimit))
+        .replace("{limit}", String(quota.dailyLimit));
+    }
+    return S.quotaLeft
+      .replace("{left}", String(remaining))
+      .replace("{limit}", String(quota.dailyLimit));
+  }
+
   function luaToolsBuildConnectedAccount(status, options) {
     var S = luaToolsStrings();
     options = options || {};
@@ -292,6 +315,13 @@
     name.textContent = (status && status.account && status.account.displayName) || "lua.tools";
     var state = document.createElement("small"); state.textContent = S.connected;
     identity.appendChild(name); identity.appendChild(state);
+    var quotaCopy = luaToolsFormatQuota(status && status.quota, S);
+    if (quotaCopy) {
+      var quotaNode = document.createElement("span");
+      quotaNode.className = "lumen-account-quota";
+      quotaNode.textContent = quotaCopy;
+      identity.appendChild(quotaNode);
+    }
     var logout = luaToolsButton(S.logout, false); logout.className += " lumen-account-logout";
 
     // Nothing to configure once connected: the Discord-cleanup preference belongs
@@ -709,6 +739,7 @@
         configured: !!status.configured,
         displayName: status.account && status.account.displayName || "",
         avatarUrl: status.account && status.account.avatarUrl || "",
+        quota: status.quota || null,
       });
       notify(status);
       if (renderedKey === key) return;
@@ -718,7 +749,8 @@
     }
     function refresh(opts) {
       var background = !!(opts && opts.background);
-      return call("GetLuaToolsAuthStatus", {}).then(luaToolsParse).then(function (status) {
+      var forceRefresh = !!(opts && opts.forceRefresh);
+      return call("GetLuaToolsAuthStatus", forceRefresh ? { refresh: true } : {}).then(luaToolsParse).then(function (status) {
         if (!(status && status.success)) throw new Error((status && status.error) || "status unavailable");
         _luaToolsAuthStatusCache = status;
         applyStatus(status);
@@ -771,7 +803,6 @@
     }
 
     function renderSignedOut() {
-      var intro = document.createElement("p"); intro.className = "lumen-account-intro"; intro.textContent = S.accountIntro;
       var grid = document.createElement("div"); grid.className = "lumen-account-login-grid";
       var discord = document.createElement("section"); discord.setAttribute("data-method", "discord");
       var discordIcon = document.createElement("span"); discordIcon.className = "lumen-account-method-icon"; discordIcon.innerHTML = LUA_TOOLS_DISCORD_SVG;
@@ -815,7 +846,7 @@
       // through Discord, so hand-pasted cookies were a dead end that only made
       // the screen look like it had a hidden expert mode. The backend RPC
       // (AdoptLuaToolsSessionValue) is untouched if it's ever needed again.
-      panel.appendChild(intro); panel.appendChild(grid); panel.appendChild(statusNode);
+      panel.appendChild(grid); panel.appendChild(statusNode);
 
       codeInput.addEventListener("input", function () {
         codeInput.value = codeInput.value.toUpperCase().replace(/[^A-Z0-9]/g, "").slice(0, 6);
@@ -905,9 +936,9 @@
 
     if (_luaToolsAuthStatusCache) {
       applyStatus(_luaToolsAuthStatusCache);
-      return refresh({ background: true });
+      return refresh({ background: true, forceRefresh: true });
     }
     panel.textContent = "";
     panel.appendChild(luaToolsLoadingEl(S.checking));
-    return refresh();
+    return refresh({ forceRefresh: true });
   }

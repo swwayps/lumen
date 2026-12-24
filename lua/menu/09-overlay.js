@@ -108,6 +108,7 @@
       resetBtn.textContent = S0.reset || "Reset to defaults";
     };
     resetBtn.addEventListener("click", function () {
+      if (resetBtn.classList.contains("disabled")) return;
       if (!armed) {
         armed = true;
         resetBtn.classList.add("confirm");
@@ -121,6 +122,7 @@
           var cfg = JSON.parse(res);
           if (!cfg || !cfg.success) throw new Error((cfg && cfg.error) || "reset failed");
           _slsConfigCache = cfg;
+          syncSlsLockedUI(cfg);
           renderConfig(slsBody, cfg);
         })
         .catch(function (e) {
@@ -236,34 +238,211 @@
     var preloadStarted = false;
     var currentTab = "sls";
     var accountPreviousTab = "sls";
+    var hasRyuuAccount = typeof renderRyuuAccount === "function" && typeof ryuuStrings === "function";
+    var activeAccountProvider = "lua.tools";
+    var luaToolsAuthState = null;
+    var ryuuAuthState = null;
+    var luaToolsAuthSettled = false;
+    var ryuuAuthSettled = !hasRyuuAccount;
+    var accountSwitcherTabs = {};
+    var accountSubPanels = {};
+    var accountSubInitialized = { "lua.tools": false, ryuu: false };
 
-    function updateAccountEntry(status) {
+    function renderAccountHeaderTitle() {
+      h.textContent = "";
+      var accountTitle = document.createElement("span");
+      accountTitle.className = "lumen-account-title";
+      if (hasRyuuAccount && activeAccountProvider === "ryuu") {
+        accountTitle.appendChild(ryuuMarkElement("lumen-account-title-mark"));
+        var ryuuTitleText = document.createElement("span");
+        ryuuTitleText.textContent = ryuuStrings().title;
+        accountTitle.appendChild(ryuuTitleText);
+      } else {
+        accountTitle.appendChild(luaToolsLogoImage("lumen-account-title-mark"));
+        var accountTitleText = document.createElement("span");
+        accountTitleText.textContent = luaToolsStrings().accountTitle;
+        accountTitle.appendChild(accountTitleText);
+      }
+      h.appendChild(accountTitle);
+    }
+
+    function syncAccountSwitcherUI() {
+      var ltConnected = !!(luaToolsAuthState && luaToolsAuthState.configured);
+      var ryuuConnected = !!(ryuuAuthState && ryuuAuthState.configured);
+      if (accountSwitcherTabs["lua.tools"]) {
+        accountSwitcherTabs["lua.tools"].classList.toggle("active", activeAccountProvider === "lua.tools");
+        accountSwitcherTabs["lua.tools"].classList.toggle("connected", ltConnected);
+        accountSwitcherTabs["lua.tools"].setAttribute("aria-selected", activeAccountProvider === "lua.tools" ? "true" : "false");
+      }
+      if (accountSwitcherTabs.ryuu) {
+        accountSwitcherTabs.ryuu.classList.toggle("active", activeAccountProvider === "ryuu");
+        accountSwitcherTabs.ryuu.classList.toggle("connected", ryuuConnected);
+        accountSwitcherTabs.ryuu.setAttribute("aria-selected", activeAccountProvider === "ryuu" ? "true" : "false");
+      }
+    }
+
+    function syncAccountSubPanels(tabVisible) {
+      if (accountSubPanels["lua.tools"]) {
+        accountSubPanels["lua.tools"].style.display =
+          (tabVisible && activeAccountProvider === "lua.tools") ? "block" : "none";
+      }
+      if (accountSubPanels.ryuu) {
+        accountSubPanels.ryuu.style.display =
+          (tabVisible && activeAccountProvider === "ryuu") ? "block" : "none";
+      }
+    }
+
+    function ensureAccountProvider(provider) {
+      if (!accountBody) return Promise.resolve();
+      if (provider === "ryuu" && hasRyuuAccount) {
+        if (!accountSubInitialized.ryuu && accountSubPanels.ryuu) {
+          accountSubInitialized.ryuu = true;
+          return Promise.resolve(renderRyuuAccount(accountSubPanels.ryuu, {
+            onStatus: updateRyuuAccountStatus,
+          }));
+        }
+        return Promise.resolve();
+      }
+      if (!accountSubInitialized["lua.tools"] && accountSubPanels["lua.tools"]) {
+        accountSubInitialized["lua.tools"] = true;
+        return Promise.resolve(renderLuaToolsAccount(accountSubPanels["lua.tools"], {
+          onStatus: updateLuaToolsAccountStatus,
+          onAuthChanged: invalidateFixes,
+        }));
+      }
+      return Promise.resolve();
+    }
+
+    function selectAccountProvider(provider) {
+      if (provider !== "ryuu" || !hasRyuuAccount) provider = "lua.tools";
+      activeAccountProvider = provider;
+      syncAccountSwitcherUI();
+      syncAccountSubPanels(currentTab === "account");
+      if (currentTab === "account") {
+        renderAccountHeaderTitle();
+        ensureAccountProvider(provider);
+      }
+    }
+
+    function updateAccountEntry() {
       if (!accountEntry) return;
-      var configured = !!(status && status.configured);
-      var displayName = configured && status.account && status.account.displayName;
-      accountName.textContent = displayName || luaToolsStrings().signIn;
-      accountCopy.textContent = configured ? luaToolsStrings().connected : luaToolsStrings().unlock;
+      syncAccountSwitcherUI();
+      if (!luaToolsAuthSettled) return;
+
+      var ltOk = !!(luaToolsAuthState && luaToolsAuthState.configured);
+      var ryuuOk = hasRyuuAccount && !!(ryuuAuthState && ryuuAuthState.configured);
+      var connectedCount = (ltOk ? 1 : 0) + (ryuuOk ? 1 : 0);
+      var anyConnected = connectedCount > 0;
+      var ltName = ltOk && luaToolsAuthState.account && luaToolsAuthState.account.displayName;
+      var ryuuName = ryuuOk && ryuuAuthState.account && ryuuAuthState.account.displayName;
+      var ltAvatar = ltOk && typeof luaToolsSafeAvatar === "function"
+        && luaToolsSafeAvatar(luaToolsAuthState.account && luaToolsAuthState.account.avatarUrl);
+      var ryuuAvatar = ryuuOk && typeof luaToolsSafeAvatar === "function"
+        && luaToolsSafeAvatar(ryuuAuthState.account && ryuuAuthState.account.avatarUrl);
+
+      if (connectedCount === 2) {
+        accountName.textContent = ltName || ryuuName || "lua.tools";
+        accountCopy.textContent = luaToolsStrings().connected;
+      } else if (ltOk) {
+        accountName.textContent = ltName || "lua.tools";
+        accountCopy.textContent = luaToolsStrings().connected;
+      } else if (ryuuOk) {
+        accountName.textContent = ryuuName || "Ryuu";
+        accountCopy.textContent = ryuuStrings().connected;
+      } else {
+        accountName.textContent = luaToolsStrings().signIn;
+        accountCopy.textContent = luaToolsStrings().unlock;
+      }
+
       accountEntry.classList.remove("checking");
-      accountEntry.classList.toggle("connected", configured);
+      accountEntry.classList.toggle("connected", anyConnected);
       accountAvatar.textContent = "";
-      var avatarUrl = configured && luaToolsSafeAvatar(status.account && status.account.avatarUrl);
+      var avatarUrl = ltAvatar || ryuuAvatar;
       if (avatarUrl) {
         accountAvatar.classList.remove("branded");
         var image = document.createElement("img"); image.src = avatarUrl; image.alt = "";
         accountAvatar.appendChild(image);
       } else {
-        // Marks the avatar as wearing the lua.tools badge, which drops its own rim
+        // Marks the avatar as wearing the brand badge, which drops its own rim
         // and fill for as long as the badge is the visible layer.
         accountAvatar.classList.add("branded");
-        // With no Discord picture to show, the row rests on the lua.tools mark and
+        // With no Discord picture to show, the row rests on the service mark and
         // trades it for the profile glyph on hover: branding at a glance, and the
         // "this is your account" affordance the moment you aim at the row.
-        accountAvatar.appendChild(luaToolsLogoImage("lumen-account-avatar-brand"));
+        if (ryuuOk && !ltOk && typeof ryuuMarkElement === "function") {
+          accountAvatar.appendChild(ryuuMarkElement("lumen-account-avatar-brand"));
+        } else {
+          accountAvatar.appendChild(luaToolsLogoImage("lumen-account-avatar-brand"));
+        }
         var glyph = document.createElement("span");
         glyph.className = "lumen-account-avatar-glyph";
         glyph.innerHTML = LUA_TOOLS_USER_SVG;
         accountAvatar.appendChild(glyph);
       }
+    }
+
+    function updateLuaToolsAccountStatus(status) {
+      luaToolsAuthSettled = true;
+      luaToolsAuthState = status || null;
+      updateAccountEntry();
+    }
+
+    function updateRyuuAccountStatus(status) {
+      ryuuAuthSettled = true;
+      ryuuAuthState = status || null;
+      updateAccountEntry();
+    }
+
+    function mountAccountsPanel() {
+      if (!accountBody) return Promise.resolve();
+      if (!hasRyuuAccount) {
+        accountSubPanels["lua.tools"] = accountBody;
+        return ensureAccountProvider("lua.tools");
+      }
+      accountBody.textContent = "";
+      var RS = ryuuStrings();
+      var switcher = document.createElement("div");
+      switcher.className = "lumen-accounts-switcher";
+      switcher.setAttribute("role", "tablist");
+      switcher.setAttribute("aria-label", RS.accountsLabel);
+
+      function makeProviderTab(id, label, markNode) {
+        var tab = document.createElement("button");
+        tab.type = "button";
+        tab.className = "lumen-accounts-tab";
+        tab.setAttribute("role", "tab");
+        tab.setAttribute("data-provider", id);
+        if (markNode) tab.appendChild(markNode);
+        var text = document.createElement("span");
+        text.textContent = label;
+        var dot = document.createElement("span");
+        dot.className = "lumen-accounts-tab-dot";
+        dot.setAttribute("aria-hidden", "true");
+        tab.appendChild(text);
+        tab.appendChild(dot);
+        tab.addEventListener("click", function () { selectAccountProvider(id); });
+        switcher.appendChild(tab);
+        accountSwitcherTabs[id] = tab;
+        return tab;
+      }
+
+      makeProviderTab("lua.tools", RS.providerLuaTools, luaToolsLogoImage("lumen-accounts-tab-mark"));
+      makeProviderTab("ryuu", RS.providerRyuu, ryuuMarkElement("lumen-accounts-tab-mark"));
+
+      var ltPanel = document.createElement("div");
+      ltPanel.className = "lumen-accounts-provider-panel";
+      var ryuuPanel = document.createElement("div");
+      ryuuPanel.className = "lumen-accounts-provider-panel";
+      accountSubPanels["lua.tools"] = ltPanel;
+      accountSubPanels.ryuu = ryuuPanel;
+
+      accountBody.appendChild(switcher);
+      accountBody.appendChild(ltPanel);
+      accountBody.appendChild(ryuuPanel);
+
+      syncAccountSwitcherUI();
+      syncAccountSubPanels(currentTab === "account");
+      return ensureAccountProvider(activeAccountProvider);
     }
 
     function invalidateFixes() {
@@ -298,9 +477,30 @@
         });
     }
 
+    function syncSlsLockedUI(config) {
+      if (config && typeof config.slsLoaded === "boolean") {
+        try { window.__lumenSlsLoaded = config.slsLoaded; } catch (e) {}
+        if (config.slsLoaded === false && typeof setMoonPillSlsMissing === "function") {
+          setMoonPillSlsMissing(true);
+        }
+      }
+      var locked = (config && config.slsLoaded === false) || window.__lumenSlsLoaded === false;
+      resetBtn.classList.toggle("disabled", locked);
+      if (locked) {
+        disarm();
+        resetBtn.setAttribute("aria-disabled", "true");
+      } else if (typeof resetBtn.removeAttribute === "function") {
+        resetBtn.removeAttribute("aria-disabled");
+      }
+    }
+
     function loadSlsConfig() {
       if (_slsConfigCache) {
-        var cachedSnap = JSON.stringify(_slsConfigCache.values || {});
+        var cachedSnap = JSON.stringify({
+          values: _slsConfigCache.values || {},
+          slsLoaded: _slsConfigCache.slsLoaded,
+        });
+        syncSlsLockedUI(_slsConfigCache);
         renderConfig(slsBody, _slsConfigCache);
         preloadRemainingTabs();
         return call("GetSlsConfig", {})
@@ -308,7 +508,12 @@
             var config = JSON.parse(res);
             if (!config || !config.success) return _slsConfigCache;
             _slsConfigCache = config;
-            if (JSON.stringify(config.values || {}) !== cachedSnap) {
+            syncSlsLockedUI(config);
+            var nextSnap = JSON.stringify({
+              values: config.values || {},
+              slsLoaded: config.slsLoaded,
+            });
+            if (nextSnap !== cachedSnap) {
               renderConfig(slsBody, config);
             }
             return config;
@@ -334,6 +539,7 @@
           var config = JSON.parse(res);
           if (!config || !config.success) throw new Error((config && config.error) || "load failed");
           _slsConfigCache = config;
+          syncSlsLockedUI(config);
           renderConfig(slsBody, config);
           // The lightweight default panel is usable before background work is
           // queued. All remaining panels then warm once and retain their DOM.
@@ -362,10 +568,7 @@
       else if (which === "fixes" && fixesBody) loading = renderLuaToolsFixes(fixesBody);
       else if (which === "themes") loading = renderThemes(themesBody);
       else if (which === "about") loading = renderAbout(aboutBody);
-      else if (which === "account" && accountBody) loading = renderLuaToolsAccount(accountBody, {
-        onStatus: updateAccountEntry,
-        onAuthChanged: invalidateFixes,
-      });
+      else if (which === "account" && accountBody) loading = mountAccountsPanel();
       initialized[which] = Promise.resolve(loading);
       return initialized[which];
     }
@@ -391,8 +594,10 @@
       if (themesBody) themesBody.style.display = which === "themes" ? "block" : "none";
       aboutBody.style.display = which === "about" ? "block" : "none";
       if (accountBody) accountBody.style.display = which === "account" ? "block" : "none";
+      syncAccountSubPanels(which === "account");
       var warm = !!initialized[which];
       ensureTab(which);
+      if (which === "account" && warm) ensureAccountProvider(activeAccountProvider);
       // The panel keeps its DOM, so coming back to an already-loaded Game
       // Updates tab shows it instantly; confirm the list against disk in the
       // background so a game added meanwhile (LuaTools, the Fixes menu) appears
@@ -435,14 +640,7 @@
         restartBtn.style.display = "none";
         clearBtn.style.display = "none";
       } else if (which === "account") {
-        h.textContent = "";
-        var accountTitle = document.createElement("span");
-        accountTitle.className = "lumen-account-title";
-        accountTitle.appendChild(luaToolsLogoImage("lumen-account-title-mark"));
-        var accountTitleText = document.createElement("span");
-        accountTitleText.textContent = luaToolsStrings().accountTitle;
-        accountTitle.appendChild(accountTitleText);
-        h.appendChild(accountTitle);
+        renderAccountHeaderTitle();
         resetBtn.style.display = "none";
         restartBtn.style.display = "none";
         clearBtn.style.display = "none";
@@ -465,7 +663,19 @@
     });
     accountBack.addEventListener("click", function () { selectTab(accountPreviousTab); });
     var requestedTab = window.__lumenSettingsInitialTab;
+    var requestedAccountProvider = window.__lumenSettingsInitialAccountProvider;
     window.__lumenSettingsInitialTab = null;
+    window.__lumenSettingsInitialAccountProvider = null;
+    if (requestedAccountProvider === "ryuu" && hasRyuuAccount) {
+      activeAccountProvider = "ryuu";
+    } else if (requestedAccountProvider === "lua.tools") {
+      activeAccountProvider = "lua.tools";
+    }
+    window.__lumenSelectAccountProvider = function (provider) {
+      if (currentTab !== "account") accountPreviousTab = currentTab;
+      selectAccountProvider(provider);
+      selectTab("account");
+    };
     // A live theme apply restarts the JS context; sessionStorage survives it and
     // brings the user back to the Themes tab. The account deep-link takes priority.
     var returnTab = null;
@@ -474,14 +684,25 @@
       : (returnTab === "themes" ? "themes" : "sls"));
     if (accountEntry) {
       if (typeof _luaToolsAuthStatusCache !== "undefined" && _luaToolsAuthStatusCache) {
-        updateAccountEntry(_luaToolsAuthStatusCache);
+        updateLuaToolsAccountStatus(_luaToolsAuthStatusCache);
+      }
+      if (hasRyuuAccount && typeof _ryuuAuthStatusCache !== "undefined" && _ryuuAuthStatusCache) {
+        updateRyuuAccountStatus(_ryuuAuthStatusCache);
       }
       call("GetLuaToolsAuthStatus", {}).then(luaToolsParse).then(function (status) {
         if (status && status.success && typeof _luaToolsAuthStatusCache !== "undefined") {
           _luaToolsAuthStatusCache = status;
         }
-        updateAccountEntry(status);
-      }).catch(function () {});
+        updateLuaToolsAccountStatus(status);
+      }).catch(function () { updateLuaToolsAccountStatus(null); });
+      if (hasRyuuAccount) {
+        call("GetRyuuAuthStatus", {}).then(luaToolsParse).then(function (status) {
+          if (status && status.success && typeof _ryuuAuthStatusCache !== "undefined") {
+            _ryuuAuthStatusCache = status;
+          }
+          updateRyuuAccountStatus(status && status.success ? status : null);
+        }).catch(function () { updateRyuuAccountStatus(null); });
+      }
     }
 
     var onKey = function (e) {
@@ -741,6 +962,20 @@
   window.__lumenCloseOverlay = closeOverlay;
   window.__lumenShowChangelog = showChangelogModal;
   window.__lumenOpenLuaToolsAccount = function () {
+    if (document.getElementById(OVERLAY_ID) && typeof window.__lumenSelectAccountProvider === "function") {
+      window.__lumenSelectAccountProvider("lua.tools");
+      return;
+    }
     window.__lumenSettingsInitialTab = "account";
+    window.__lumenSettingsInitialAccountProvider = "lua.tools";
+    openOverlay();
+  };
+  window.__lumenOpenRyuuAccount = function () {
+    if (document.getElementById(OVERLAY_ID) && typeof window.__lumenSelectAccountProvider === "function") {
+      window.__lumenSelectAccountProvider("ryuu");
+      return;
+    }
+    window.__lumenSettingsInitialTab = "account";
+    window.__lumenSettingsInitialAccountProvider = "ryuu";
     openOverlay();
   };

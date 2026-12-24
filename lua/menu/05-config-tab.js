@@ -3,7 +3,7 @@
 // LM-FRAGMENT by boot.lua (read_menu_js). Not a standalone module. See 01-core.js.
 
 
-  function makeRow(entry, value, S, onChange) {
+  function makeRow(entry, value, S, onChange, locked) {
     var row = document.createElement("div");
     row.className = "lumen-row";
 
@@ -30,13 +30,15 @@
       var cb = document.createElement("input");
       cb.type = "checkbox";
       cb.checked = !!value;
+      if (locked) cb.disabled = true;
       var sl = document.createElement("span");
       sl.className = "sl";
-      cb.addEventListener("change", function () { onChange(cb.checked); });
+      cb.addEventListener("change", function () { if (!locked) onChange(cb.checked); });
       sw.appendChild(cb); sw.appendChild(sl);
       ctrl.appendChild(sw);
     } else if (entry.type === "enum") {
       var sel = document.createElement("select");
+      if (locked) sel.disabled = true;
       (entry.options || []).forEach(function (opt, i) {
         var o = document.createElement("option");
         o.value = String(opt);
@@ -44,11 +46,12 @@
         if (String(opt) === String(value)) o.selected = true;
         sel.appendChild(o);
       });
-      sel.addEventListener("change", function () { onChange(Number(sel.value)); });
+      sel.addEventListener("change", function () { if (!locked) onChange(Number(sel.value)); });
       ctrl.appendChild(sel);
     } else if (entry.type === "int") {
       var ni = document.createElement("input");
       ni.type = "number";
+      if (locked) ni.disabled = true;
       var hasMin = typeof entry.min === "number";
       var hasMax = typeof entry.max === "number";
       if (hasMin) ni.min = String(entry.min);
@@ -61,6 +64,7 @@
       };
       ni.value = String(clampInt(value != null ? value : 0));
       ni.addEventListener("change", function () {
+        if (locked) return;
         var v = clampInt(ni.value);
         ni.value = String(v); // reflect the clamp back into the box
         onChange(v);
@@ -69,8 +73,9 @@
     } else {
       var ti = document.createElement("input");
       ti.type = "text";
+      if (locked) ti.disabled = true;
       ti.value = value != null ? String(value) : "";
-      ti.addEventListener("change", function () { onChange(ti.value); });
+      ti.addEventListener("change", function () { if (!locked) onChange(ti.value); });
       ctrl.appendChild(ti);
     }
     row.appendChild(ctrl);
@@ -93,16 +98,41 @@
   function renderConfig(body, config) {
     var S = I18N[pickLang()] || I18N.en;
     body.textContent = "";
+    var slsLocked = (config && config.slsLoaded === false) || window.__lumenSlsLoaded === false;
+
+    if (slsLocked) {
+      var slsS = typeof slsStrings === "function" ? slsStrings() : (S.sls || I18N.en.sls || {});
+      var banner = document.createElement("div");
+      banner.className = "lumen-sls-locked-banner";
+      if (typeof SLS_WARN_TRIANGLE_SVG === "string") {
+        var bIcon = document.createElement("span");
+        bIcon.className = "lumen-sls-pill-warn";
+        bIcon.setAttribute("aria-hidden", "true");
+        bIcon.innerHTML = SLS_WARN_TRIANGLE_SVG;
+        banner.appendChild(bIcon);
+      }
+      var bText = document.createElement("span");
+      bText.textContent = slsS.lockedBanner
+        || "slsteam-moon settings are disabled because slsteam-moon is not loaded in this Steam session.";
+      banner.appendChild(bText);
+      body.appendChild(banner);
+    }
+
+    var slsSection = document.createElement("div");
+    slsSection.className = "lumen-sls-config-section" + (slsLocked ? " lumen-sls-locked" : "");
+    if (slsLocked) slsSection.setAttribute("aria-disabled", "true");
+
     var note = document.createElement("div");
     note.className = "lumen-note";
     note.textContent = S.note;
-    body.appendChild(note);
+    slsSection.appendChild(note);
 
     (config.schema || []).forEach(function (entry) {
       if (entry.hidden) return; // deprecated/no-op keys are parsed but not shown
       var current = (config.values || {})[entry.key];
       if (current === undefined) current = entry.default;
       var row = makeRow(entry, current, S, function (newVal) {
+        if (slsLocked) return;
         call("SetSlsConfig", { json: JSON.stringify({ key: entry.key, value: newVal }) })
           .then(function (res) {
             var ok = false;
@@ -122,10 +152,11 @@
             if (entry.restart_on_change) showConfigRestartPrompt(entry, S);
           })
           .catch(function (e) { log("SetSlsConfig error", entry.key, e); });
-      });
-      body.appendChild(row);
+      }, slsLocked);
+      slsSection.appendChild(row);
     });
 
+    body.appendChild(slsSection);
     renderPluginSection(body);
   }
 

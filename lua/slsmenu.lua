@@ -21,14 +21,19 @@ local function schema_entry(key)
   return nil
 end
 
--- get(path) -> JSON string {success=true, schema=..., values=...}
-function slsmenu.get(path)
+-- get(path[, opts]) -> JSON string {success=true, schema=..., values=...[, slsLoaded=...]}
+function slsmenu.get(path, opts)
   local values = slsconfig.read(path)
-  return json.encode({
+  local out = {
     success = true,
     schema = slsconfig.SCHEMA,
     values = values,
-  })
+  }
+  if type(opts) == "table" and type(opts.sls_loaded) == "function" then
+    local ok, loaded = pcall(opts.sls_loaded)
+    if ok then out.slsLoaded = loaded and true or false end
+  end
+  return json.encode(out)
 end
 
 -- Coerce a frontend value to the Lua type the key expects, so a stray string
@@ -70,16 +75,21 @@ end
 -- reset(path) -> JSON string {success=...[, error]}. Restores all keys to their
 -- defaults and (on success) returns the fresh {schema, values} so the frontend
 -- can re-render the tab without a second round-trip.
-function slsmenu.reset(path)
+function slsmenu.reset(path, opts)
   local ok, err = slsconfig.reset_to_defaults(path)
   if not ok then
     return json.encode({ success = false, error = tostring(err) })
   end
-  return json.encode({
+  local out = {
     success = true,
     schema = slsconfig.SCHEMA,
     values = slsconfig.read(path),
-  })
+  }
+  if type(opts) == "table" and type(opts.sls_loaded) == "function" then
+    local ok_loaded, loaded = pcall(opts.sls_loaded)
+    if ok_loaded then out.slsLoaded = loaded and true or false end
+  end
+  return json.encode(out)
 end
 
 -- register(registry[, opts]): install GetSlsConfig / SetSlsConfig bound to the
@@ -89,6 +99,8 @@ function slsmenu.register(registry, opts)
   opts = opts or {}
   local path = opts.path or slsconfig.default_path()
   local on_values = opts.on_values
+  local get_opts = type(opts.sls_loaded) == "function"
+    and { sls_loaded = opts.sls_loaded } or nil
 
   local function publish(values)
     if type(on_values) == "function" then
@@ -97,7 +109,7 @@ function slsmenu.register(registry, opts)
   end
 
   registry.GetSlsConfig = function()
-    return slsmenu.get(path)
+    return slsmenu.get(path, get_opts)
   end
   registry.SetSlsConfig = function(json_str)
     local result = slsmenu.set(path, json_str)
@@ -108,7 +120,7 @@ function slsmenu.register(registry, opts)
     return result
   end
   registry.ResetSlsConfig = function()
-    local result = slsmenu.reset(path)
+    local result = slsmenu.reset(path, get_opts)
     local ok, response = pcall(json.decode, result)
     if ok and response.success == true then
       publish(response.values)

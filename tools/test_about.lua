@@ -802,5 +802,60 @@ do
   check("changelog after ack is no longer pending", after_ack.pending == false and after_ack.loading == nil)
 end
 
+-- ── Optional cloudredirect-moon entry in get_versions ────────────────────────
+do
+  local http = {
+    get = function(url)
+      if url:find("cloudredirect%-moon/releases/latest", 1) then
+        return { status = 200, body = '{"tag_name":"v2.6.7","published_at":"2026-12-18T19:02:39Z","assets":[]}' }
+      end
+      if url:find("cloudredirect%-moon/contents/cloud_redirect%.so", 1) then
+        return { status = 200, body = '{"name":"cloud_redirect.so","sha":"50be5b066f8ecabda7e90ef7c7c020b041c80f58","size":6942176}' }
+      end
+      if url:find("/contents/", 1, true) then
+        return { status = 404, body = "{}" }
+      end
+      local name = url:find("/lumen/", 1, true) and "lumen-linux.zip"
+        or url:find("luatools%-moon", 1) and "luatools-linux.zip"
+        or "slsteam-moon-linux-3.2-lumen.zip"
+      return { status = 200, body = '{"tag_name":"v3.2","assets":[{"name":"' .. name .. '","id":100,"created_at":"2026-12-22T00:00:00Z","size":100}]}' }
+    end,
+  }
+  local installed_json = json.encode({
+    slsteam_moon = { tag = "v3.2", id = 100 },
+    plugin = { tag = "v3.2", id = 100 },
+    lumen = { tag = "v3.2", id = 100 },
+    cloudredirect = {
+      tag = "v2.6.7",
+      asset_at = "2026-12-18T19:02:39Z",
+      id = "50be5b066f8ecabda7e90ef7c7c020b041c80f58",
+      size = 6942176,
+    },
+  })
+  local with_cr = about.get_versions({
+    http = http,
+    include_cloudredirect = true,
+    read_file = reader_returning(installed_json),
+  })
+  check("gv cloudredirect appended right after lumen when installed",
+    #with_cr.components == 4
+      and with_cr.components[3].key == "lumen"
+      and with_cr.components[4].key == "cloudredirect"
+      and with_cr.components[4].name == "cloudredirect-moon")
+  check("gv cloudredirect enriches master blob sha + release date and marks current",
+    with_cr.components[4].installed == "v2.6.7"
+      and with_cr.components[4].latest == "v2.6.7"
+      and with_cr.components[4].latestBuild == "18/12/2026"
+      and with_cr.components[4].latestAsset == "#50be5b066f8e"
+      and with_cr.components[4].state == "current")
+
+  local without_cr = about.get_versions({
+    http = http,
+    include_cloudredirect = false,
+    read_file = reader_returning(installed_json),
+  })
+  check("gv omits cloudredirect when not installed", #without_cr.components == 3)
+end
+
 print(string.format("about: %d passed, %d failed", pass, fail))
 os.exit(fail == 0 and 0 or 1)

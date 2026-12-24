@@ -15,10 +15,11 @@
     var S = (I18N[pickLang()] || I18N.en).about || I18N.en.about;
     body.textContent = "";
 
-    var intro = document.createElement("div");
-    intro.className = "lumen-about-intro";
-    intro.textContent = S.intro;
-    body.appendChild(intro);
+    // ── credit (placed directly beneath the About heading) ──────────────────
+    var credit = document.createElement("div");
+    credit.className = "lumen-about-credit";
+    credit.textContent = "by SWay";
+    body.appendChild(credit);
 
     // ── versions list ────────────────────────────────────────────────────────
     // Render the three component rows INSTANTLY (names are known client-side),
@@ -57,6 +58,9 @@
     // sets window.__lumenNoPlugin, and GetAboutVersions omits it too).
     if (window.__lumenNoPlugin) {
       COMPS = COMPS.filter(function (c) { return c.key !== "plugin"; });
+    }
+    if (window.__lumenCloud) {
+      COMPS.push({ key: "cloudredirect", name: "cloudredirect-moon" });
     }
     var rowsByKey = {};
     COMPS.forEach(function (c) {
@@ -119,6 +123,34 @@
     var channelCard = channelAction(S, saveChannel, loadVersions, previewChannel, retryVersions);
     actions.appendChild(channelCard.el);
 
+    actions.appendChild(actionRow(S.updateTitle, S.updateDesc, S.updateBtn, {
+      onConfirmed: function (btn) {
+        btn.classList.add("busy");
+        pendingChannelSave.then(function () { return call("UpdateAll", {}); })
+          .then(function (res) {
+            btn.classList.remove("busy");
+            var r = typeof res === "string" ? JSON.parse(res) : res;
+            if (r && r.success) {
+              aboutModal(S.updateOpenedTitle, S.updateOpenedBody, S.ok);
+            } else {
+              var msg = r && r.error ? String(r.error) : "";
+              // A missing terminal returns a specific error; show the manual
+              // command in that case, otherwise the generic failure.
+              if (msg.indexOf("No terminal") !== -1) {
+                aboutModal(S.updateTitle, S.updateNoTerm, S.ok);
+              } else {
+                aboutModal(S.updateTitle, S.updateFail + msg, S.ok);
+              }
+            }
+          })
+          .catch(function (e) {
+            btn.classList.remove("busy");
+            log("UpdateAll", e);
+            aboutModal(S.updateTitle, S.updateFail + (e && e.message ? e.message : e), S.ok);
+          });
+      },
+    }));
+
     actions.appendChild(actionRow(S.uninstallTitle, S.uninstallDesc, S.uninstallBtn, {
       btnClass: "danger",
       onConfirmed: function (btn) {
@@ -156,34 +188,6 @@
       },
     }));
 
-    actions.appendChild(actionRow(S.updateTitle, S.updateDesc, S.updateBtn, {
-      onConfirmed: function (btn) {
-        btn.classList.add("busy");
-        pendingChannelSave.then(function () { return call("UpdateAll", {}); })
-          .then(function (res) {
-            btn.classList.remove("busy");
-            var r = typeof res === "string" ? JSON.parse(res) : res;
-            if (r && r.success) {
-              aboutModal(S.updateOpenedTitle, S.updateOpenedBody, S.ok);
-            } else {
-              var msg = r && r.error ? String(r.error) : "";
-              // A missing terminal returns a specific error; show the manual
-              // command in that case, otherwise the generic failure.
-              if (msg.indexOf("No terminal") !== -1) {
-                aboutModal(S.updateTitle, S.updateNoTerm, S.ok);
-              } else {
-                aboutModal(S.updateTitle, S.updateFail + msg, S.ok);
-              }
-            }
-          })
-          .catch(function (e) {
-            btn.classList.remove("busy");
-            log("UpdateAll", e);
-            aboutModal(S.updateTitle, S.updateFail + (e && e.message ? e.message : e), S.ok);
-          });
-      },
-    }));
-
     body.appendChild(actions);
     var loadPromise;
     if (_aboutVersionsCache) {
@@ -192,12 +196,6 @@
     } else {
       loadPromise = loadVersions();
     }
-
-    // ── credit ─────────────────────────────────────────────────────────────
-    var credit = document.createElement("div");
-    credit.className = "lumen-about-credit";
-    credit.textContent = "by SWay";
-    body.appendChild(credit);
     return loadPromise;
   }
 

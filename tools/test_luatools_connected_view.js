@@ -85,13 +85,36 @@ assert.doesNotMatch(view.node.textContent, /Ryuu|OAuth|MFA/i);
 buttons[0].listeners.click();
 assert.strictEqual(logoutCount, 1, "the remaining button should sign out of lua.tools");
 
+context.lang = "en";
+const withQuota = context.luaToolsBuildConnectedAccount(
+  {
+    account: { displayName: "SWay", avatarUrl: "" },
+    quota: { dailyUsage: 4, dailyLimit: 25, downloadsRemaining: 21 },
+  },
+  { onLogout() {} },
+);
+assert.match(withQuota.node.textContent, /21 of 25 downloads left today/);
+
+const unlimited = context.luaToolsBuildConnectedAccount(
+  {
+    account: { displayName: "Supporter", avatarUrl: "" },
+    quota: { dailyUsage: 10, unlimited: true },
+  },
+  { onLogout() {} },
+);
+assert.match(unlimited.node.textContent, /Unlimited downloads/);
+
 context.lang = "pt-BR";
 const portuguese = context.luaToolsBuildConnectedAccount(
-  { account: { displayName: "SWay", avatarUrl: "" } },
+  {
+    account: { displayName: "SWay", avatarUrl: "" },
+    quota: { dailyUsage: 25, dailyLimit: 25, downloadsRemaining: 0 },
+  },
   { onLogout() {} },
 );
 assert.match(portuguese.node.textContent, /Conectado/);
+assert.match(portuguese.node.textContent, /Limite diário atingido \(25\/25\)/);
 assert.match(portuguese.node.textContent, /Sair do lua\.tools/);
 assert.doesNotMatch(portuguese.node.textContent, /Discord no Steam/);
 
-console.log("ok   connected lua.tools account states the account and offers only sign-out");
+console.log("ok   connected lua.tools account states the account, quota, and offers only sign-out");

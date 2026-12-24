@@ -96,6 +96,7 @@ local ALLOWLIST = {
   "GetLuaToolsAuthStatus","LoginLuaToolsWithCode","StartLuaToolsDiscordLogin",
   "PollLuaToolsDiscordLogin","CancelLuaToolsDiscordLogin","LogoutLuaTools",
   "AdoptLuaToolsSessionValue",
+  "GetRyuuAuthStatus","LoginRyuuWithCode","AdoptRyuuSession","LogoutRyuu",
   "GetLuaToolsFixesCatalogue","GetLuaToolsFixesForGame","GetLuaToolsAddRecommendation",
   "StartLuaToolsRecommendedAdd","StartLuaToolsFix",
   "CompleteLuaToolsFixApply",
@@ -211,22 +212,29 @@ local function refresh_parental_unlock(values)
   end
 end
 
+local slscheck = require("slscheck")
 refresh_parental_unlock()
 require("slsmenu").register(registry, {
   path = slsconfig_path,
   on_values = refresh_parental_unlock,
+  sls_loaded = type(slscheck.is_loaded) == "function" and slscheck.is_loaded or nil,
 })
 
 -- The "Game Updates" tab (manifest pinning): assemble the per-game version
 -- tree from on-disk data and read/write the ManifestPins map in config.yaml.
 require("manifestpins").register(registry)
 
+local have_cloudredirect = slsconfig.has_cloudredirect()
+
 -- The "About" tab: report installed-vs-latest versions of the stack components
 -- (from the release tags) and open a terminal for "Update All". In no-plugin
 -- mode the plugin row is dropped and Update All re-runs the installer with
 -- --noplugin so an update never re-adds the plugin.
 local about = require("about")
-about.register(registry, { no_plugin = not have_plugin })
+about.register(registry, {
+  no_plugin = not have_plugin,
+  include_cloudredirect = have_cloudredirect,
+})
 
 -- The library-page "Fixes Menu" (menu/10-fixes-menu.js): one context RPC
 -- (install path + name + Proton-effective) so the menu can reuse the existing
@@ -235,10 +243,9 @@ require("fixesmenu").register(registry)
 
 -- The "slsteam-moon not loaded" warning (menu/13-sls-check.js): detect whether
 -- SLSsteam.so is actually injected into the running Steam client, and if not,
--- offer an auto-fix that re-installs the latest slsteam-moon, repairs the
--- *steam*.desktop launchers and relaunches Steam injected. Always registered
+-- show the persistent red menubar pill + diagnostic modal. Always registered
 -- (the check is a cheap /proc scan; it's meaningful in every mode).
-require("slscheck").register(registry)
+slscheck.register(registry)
 
 -- Native restart is always available, including --noplugin installs. Register
 -- after collecting plugin endpoints so the safe slsteam-moon-aware helper
@@ -252,7 +259,6 @@ require("steamrestart").register(registry)
 -- it there's nothing to configure, so we DON'T register the cloud RPCs and the
 -- menu hides the tab (window.__lumenCloud=false) — zero cost for users who
 -- don't use cloud saves. Single file-stat, decided once here at boot.
-local have_cloudredirect = slsconfig.has_cloudredirect()
 if have_cloudredirect then
   require("cloudsettings").register(registry)
 end
@@ -287,7 +293,7 @@ end
 local MENU_PARTS = {
   "01-core.js", "02-i18n.js", "03-styles.js", "04-overlay-helpers.js",
   "05-config-tab.js", "06-updates-helpers.js", "07-updates-tab.js",
-  "08-about-tab.js", "09-luatools-account.js", "09-overlay.js",
+  "08-about-tab.js", "09-ryuu-account.js", "09-luatools-account.js", "09-overlay.js",
   "10-auto-fix-status.js", "10-fixes-menu.js", "12-cloud-tab.js",
   "13-sls-check.js", "14-themes-tab.js", "11-menubar.js",
 }

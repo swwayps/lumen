@@ -1,18 +1,19 @@
--- slscheck: backend for the "slsteam-moon not loaded" warning modal.
+-- slscheck: backend for the "slsteam-moon not loaded" warning and diagnostics.
 --
 -- Exposes two RPCs (registered into the CDP dispatch registry by register()),
 -- each returning a JSON string per the callServerMethod convention:
---   GetSlsLoaded()  -> {success, loaded}   is SLSsteam.so mapped into Steam?
---   RunSlsAutofix() -> {success[, error, terminal]}   open a terminal + auto-fix
+--   GetSlsLoaded()   -> {success, loaded}   is SLSsteam.so mapped into Steam?
+--   RunSlsDiagnose() -> {success[, error, terminal]}  open a terminal + diagnose.sh
 --
 -- The menu (menu/13-sls-check.js) calls GetSlsLoaded the moment the moon button
--- anchors; if slsteam-moon didn't inject, it shows a modal offering the auto-fix
--- (RunSlsAutofix), which re-installs the latest slsteam-moon, repairs every
--- *steam*.desktop launcher and relaunches Steam injected.
+-- anchors; if slsteam-moon didn't inject, the menubar pill stays expanded in red
+-- and clicking it opens a modal explaining how to check the Steam shortcut and
+-- offering the Diagnose action (RunSlsDiagnose) to collect logs for a GitHub
+-- Issue.
 --
 -- Detection lives in proc.lib_mapped (a /proc/<pid>/maps scan of the running
 -- `steam` client). The terminal-launch machinery is reused verbatim from
--- about.lua so a single implementation covers "Update All" and this auto-fix.
+-- about.lua so a single implementation covers "Update All" and diagnostics.
 local json = require("json")
 local proc = require("proc")
 local about = require("about")
@@ -26,11 +27,9 @@ local slscheck = {}
 slscheck.STEAM_COMM = "steam"
 slscheck.LIB_NEEDLE = "SLSsteam.so"
 
--- The auto-fix script, served from the slsteam-moon repo's raw branch URL (like
--- install.sh) so fixes go live without cutting a new release. The main line is
--- the branch literally named `slsteam-moon`.
-slscheck.AUTOFIX_URL =
-  "https://raw.githubusercontent.com/swwayps/slsteam-moon/slsteam-moon/autofix.sh"
+-- Diagnostics collector script served from the luatools-moon main branch.
+slscheck.DIAGNOSE_URL =
+  "https://raw.githubusercontent.com/swwayps/luatools-moon/main/diagnose.sh"
 
 -- Single-quote a token for safe POSIX-shell interpolation.
 local function shq(s)
@@ -51,32 +50,32 @@ function slscheck.get_loaded(opts)
   return json.encode({ success = true, loaded = slscheck.is_loaded(opts) })
 end
 
--- The bash script the terminal runs: fetch + run autofix.sh. autofix.sh owns its
--- own success pause and the Steam relaunch, so we only pause here when the fetch
--- itself failed (no network), to keep the error on screen. No user-controlled
--- input is interpolated (the URL is a constant), so this is injection-safe.
-function slscheck.autofix_script(url)
+-- The bash script the terminal runs: fetch + run diagnose.sh and keep the
+-- window open afterwards so the user can copy the uploaded log link for a
+-- GitHub Issue. No user-controlled input is interpolated (the URL is a
+-- constant), so this is injection-safe.
+function slscheck.diagnose_script(url)
   local run = "curl -fsSL " .. shq(url) .. " | bash"
   return table.concat({
     "#!/usr/bin/env bash",
     "set -u",
-    'echo "slsteam-moon auto-fix"',
+    'echo "luatools-moon diagnostics"',
     "echo",
     run,
     "status=$?",
+    "echo",
     'if [ "$status" -ne 0 ]; then',
-    "  echo",
-    '  echo "Auto-fix could not start (exit $status). Check your internet connection."',
-    '  read -rp "Press Enter to close this window… " _',
+    '  echo "Diagnostics could not finish (exit $status). Check your internet connection."',
     "fi",
+    'read -rp "Press Enter to close this window… " _',
     "",
   }, "\n")
 end
 
--- run_autofix(opts) -> table {success[, error, terminal]}. opts (injectable for
+-- run_diagnose(opts) -> table {success[, error, terminal]}. opts (injectable for
 -- tests): which (PATH probe), write_file, spawn, tmp_path. Reuses about.lua's
 -- terminal detection + detached-launch helpers.
-function slscheck.run_autofix(opts)
+function slscheck.run_diagnose(opts)
   opts = opts or {}
   local which = opts.which or function(bin)
     local f = io.popen("command -v " .. shq(bin) .. " 2>/dev/null", "r")
@@ -85,9 +84,6 @@ function slscheck.run_autofix(opts)
     f:close()
     return out:gsub("%s+", "") ~= ""
   end
-  -- See about.update_all: this script is executed by a terminal, so it is
-  -- created privately (O_EXCL|O_NOFOLLOW, 0700) under a random name instead of a
-  -- guessable /tmp path any local process could pre-create.
   local write_file = opts.write_file or privatefs.write_script
   local spawn = opts.spawn or function(cmd) return os.execute(cmd) end
 
@@ -95,28 +91,28 @@ function slscheck.run_autofix(opts)
   if not term then
     return {
       success = false,
-      error = "No terminal emulator found. Run the auto-fix manually: "
-        .. "curl -fsSL " .. slscheck.AUTOFIX_URL .. " | bash",
+      error = "No terminal emulator found. Run diagnostics manually: "
+        .. "curl -fsSL " .. slscheck.DIAGNOSE_URL .. " | bash",
     }
   end
 
-  local script = opts.tmp_path or privatefs.temp_script_path("lumen-slsfix")
+  local script = opts.tmp_path or privatefs.temp_script_path("lumen-diagnose")
   if not script then
     return { success = false, error = "Could not create a private working directory." }
   end
-  if not write_file(script, slscheck.autofix_script(slscheck.AUTOFIX_URL)) then
-    return { success = false, error = "Could not write the auto-fix script." }
+  if not write_file(script, slscheck.diagnose_script(slscheck.DIAGNOSE_URL)) then
+    return { success = false, error = "Could not write the diagnostics script." }
   end
 
   spawn(about.build_command(about.launch_argv(term, script)))
   return { success = true, terminal = term.bin }
 end
 
--- register(registry): install GetSlsLoaded / RunSlsAutofix. Args from the
+-- register(registry): install GetSlsLoaded / RunSlsDiagnose. Args from the
 -- dispatcher are ignored (both are parameterless).
 function slscheck.register(registry)
   registry.GetSlsLoaded = function() return slscheck.get_loaded() end
-  registry.RunSlsAutofix = function() return json.encode(slscheck.run_autofix()) end
+  registry.RunSlsDiagnose = function() return json.encode(slscheck.run_diagnose()) end
   return registry
 end
 

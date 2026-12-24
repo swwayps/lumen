@@ -68,45 +68,55 @@ do
   check("get_loaded loaded=false", r2.loaded == false)
 end
 
--- ── autofix_script content ───────────────────────────────────────────────────
+-- ── diagnose_script content ──────────────────────────────────────────────────
 do
-  local s = slscheck.autofix_script(slscheck.AUTOFIX_URL)
-  check("script fetches autofix url", s:find(slscheck.AUTOFIX_URL, 1, true) ~= nil)
+  local s = slscheck.diagnose_script(slscheck.DIAGNOSE_URL)
+  check("script fetches diagnose url", s:find(slscheck.DIAGNOSE_URL, 1, true) ~= nil)
   check("script pipes to bash", s:find("| bash", 1, true) ~= nil)
-  check("script pauses only on failure", s:find('status" %-ne 0') ~= nil)
-  check("autofix url points at slsteam-moon raw branch",
-    slscheck.AUTOFIX_URL:find("swwayps/slsteam%-moon/slsteam%-moon/autofix%.sh") ~= nil)
+  check("script pauses so user can copy the uploaded link", s:find("read %-rp", 1) ~= nil)
+  check("diagnose url points at luatools-moon raw main branch",
+    slscheck.DIAGNOSE_URL:find("swwayps/luatools%-moon/main/diagnose%.sh") ~= nil)
+  check("legacy autofix surface was removed",
+    slscheck.AUTOFIX_URL == nil and slscheck.run_autofix == nil)
 end
 
--- ── run_autofix orchestration (injected effects) ─────────────────────────────
+-- ── run_diagnose orchestration (injected effects) ────────────────────────────
 do
   local wrote, spawned = nil, nil
-  local res = slscheck.run_autofix({
+  local res = slscheck.run_diagnose({
     which = function(b) return b == "konsole" end,
     write_file = function(p, t) wrote = { path = p, text = t }; return true end,
     spawn = function(cmd) spawned = cmd; return true end,
-    tmp_path = "/tmp/test-slsfix.sh",
+    tmp_path = "/tmp/test-diagnose.sh",
   })
-  check("run_autofix success", res.success == true and res.terminal == "konsole")
-  check("run_autofix wrote script", wrote and wrote.path == "/tmp/test-slsfix.sh")
-  check("run_autofix script has url", wrote and wrote.text:find(slscheck.AUTOFIX_URL, 1, true) ~= nil)
-  check("run_autofix spawned konsole detached",
+  check("run_diagnose success", res.success == true and res.terminal == "konsole")
+  check("run_diagnose wrote script", wrote and wrote.path == "/tmp/test-diagnose.sh")
+  check("run_diagnose script has url", wrote and wrote.text:find(slscheck.DIAGNOSE_URL, 1, true) ~= nil)
+  check("run_diagnose spawned konsole detached",
     spawned and spawned:find("setsid nohup", 1, true) ~= nil and spawned:find("'konsole'", 1, true) ~= nil)
 end
 
 do
-  local res = slscheck.run_autofix({ which = function() return false end })
-  check("run_autofix no terminal -> error", res.success == false
+  local res = slscheck.run_diagnose({ which = function() return false end })
+  check("run_diagnose no terminal -> error", res.success == false
     and res.error:find("terminal", 1, true) ~= nil)
 end
 
 do
-  local res = slscheck.run_autofix({
+  local res = slscheck.run_diagnose({
     which = function() return true end,
     write_file = function() return false end,
   })
-  check("run_autofix write fail -> error", res.success == false
+  check("run_diagnose write fail -> error", res.success == false
     and res.error:find("write", 1, true) ~= nil)
+end
+
+do
+  local reg = slscheck.register({})
+  check("register exposes GetSlsLoaded + RunSlsDiagnose only",
+    type(reg.GetSlsLoaded) == "function"
+      and type(reg.RunSlsDiagnose) == "function"
+      and reg.RunSlsAutofix == nil)
 end
 
 print(string.format("slscheck: %d passed, %d failed", pass, fail))

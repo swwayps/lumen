@@ -52,6 +52,20 @@ about.OPTIONAL_COMPONENTS = {
   },
 }
 
+-- Optional About-tab version entry for cloudredirect-moon, shown right after
+-- Lumen only when cloud_redirect.so is installed. Releases publish the hook
+-- directly on master without attached release assets, so latest metadata combines
+-- /releases/latest (tag + published_at) with /contents/cloud_redirect.so?ref=master
+-- (blob sha + size), matching install.sh's cloudredirect_release_info().
+about.CLOUDREDIRECT_COMPONENT = {
+  key = "cloudredirect",
+  name = "cloudredirect-moon",
+  repo = "swwayps/cloudredirect-moon",
+  asset_pat = "^cloud_redirect%.so$",
+  stable_path = "cloud_redirect.so",
+  stable_ref = "master",
+}
+
 -- The public one-liner the Update All button runs in a terminal. Raw-branch URL
 -- (not a release asset) so installer fixes go live without a rebuild.
 about.INSTALL_URL =
@@ -319,12 +333,48 @@ function about.parse_beta_info(body)
 end
 
 function about.fetch_beta_info(component, http_mod)
+  if not component or not component.beta_path then return nil end
   local r, _ = http_mod.get(about.beta_api_url(component), {
     timeout = 4,
     headers = { ["Accept"] = "application/vnd.github+json", ["User-Agent"] = "lumen" },
   })
   if not r or r.status ~= 200 then return nil end
   return about.parse_beta_info(r.body)
+end
+
+function about.stable_contents_api_url(component)
+  local url = "https://api.github.com/repos/" .. component.repo .. "/contents/"
+    .. component.stable_path
+  if type(component.stable_ref) == "string" and component.stable_ref ~= "" then
+    url = url .. "?ref=" .. component.stable_ref
+  end
+  return url
+end
+
+function about.parse_contents_info(body)
+  if type(body) ~= "string" or body == "" then return nil end
+  local ok, data = pcall(json.decode, body)
+  if not ok or type(data) ~= "table" then return nil end
+  if type(data.sha) ~= "string" or data.sha == "" then return nil end
+  return {
+    id = data.sha,
+    size = type(data.size) == "number" and data.size or nil,
+  }
+end
+
+local function merge_contents_info(info, cinfo)
+  if not cinfo then return info end
+  if not info then
+    return { tag = "", id = cinfo.id, size = cinfo.size }
+  end
+  if info.id == nil then
+    info.id = cinfo.id
+    if info.size == nil then info.size = cinfo.size end
+    if info.asset_at == nil and info.published_at ~= nil then
+      info.asset_at = info.published_at
+    end
+  end
+  return info
 end
 
 -- parse_latest_info(body, asset_pat) -> { tag, asset_at, size, id } or nil. Pure
@@ -337,11 +387,16 @@ function about.parse_latest_info(body, asset_pat)
   local tag = data.tag_name
   if type(tag) ~= "string" or tag == "" then return nil end
   local info = { tag = tag }
+  if type(data.published_at) == "string" and data.published_at ~= "" then
+    info.published_at = data.published_at
+  elseif type(data.created_at) == "string" and data.created_at ~= "" then
+    info.published_at = data.created_at
+  end
   if type(data.body) == "string" and data.body ~= "" then
     info.body = data.body
   end
   local assets = data.assets
-  if type(assets) == "table" then
+  if type(assets) == "table" and type(asset_pat) == "string" and asset_pat ~= "" then
     for _, a in ipairs(assets) do
       if type(a) == "table" and type(a.name) == "string"
           and a.name:match(asset_pat) then
@@ -362,8 +417,18 @@ function about.fetch_latest_info(component, http_mod)
     timeout = 6,
     headers = { ["Accept"] = "application/json", ["User-Agent"] = "lumen" },
   })
-  if not r or r.status ~= 200 then return nil end
-  return about.parse_latest_info(r.body, component.asset_pat)
+  local info = (r and r.status == 200)
+    and about.parse_latest_info(r.body, component.asset_pat) or nil
+  if component.stable_path and (not info or info.id == nil) then
+    local cr, _ = http_mod.get(about.stable_contents_api_url(component), {
+      timeout = 6,
+      headers = { ["Accept"] = "application/vnd.github+json", ["User-Agent"] = "lumen" },
+    })
+    local cinfo = (cr and cr.status == 200)
+      and about.parse_contents_info(cr.body) or nil
+    info = merge_contents_info(info, cinfo)
+  end
+  return info
 end
 
 -- get_versions(opts) -> table {success=true, components={...}}. opts (all
@@ -379,6 +444,12 @@ function about.get_versions(opts)
   local include_plugin = opts.include_plugin ~= false
   local installed = about.read_installed(
     opts.versions_path or about.versions_path(), opts.read_file)
+  local include_cloudredirect
+  if opts.include_cloudredirect ~= nil then
+    include_cloudredirect = opts.include_cloudredirect == true
+  else
+    include_cloudredirect = type(installed) == "table" and installed.cloudredirect ~= nil
+  end
   local channels = about.read_channels(
     opts.channels_path or about.channels_path(), opts.read_file)
 
@@ -386,6 +457,7 @@ function about.get_versions(opts)
   local function stable_info(component)
     local latest = about.fetch_latest_info(component, http_mod)
     if latest and latest.id ~= nil then return latest end
+    if not component.mirror_key then return latest end
     if not mirror_fetched then
       mirror_manifest = about.fetch_mirror_manifest(http_mod)
       mirror_fetched = true
@@ -394,38 +466,46 @@ function about.get_versions(opts)
       component.mirror_key or component.key) or latest
   end
 
-  local out = {}
-  local any_beta_available = false
+  local components_list = {}
   for _, c in ipairs(about.COMPONENTS) do
     if include_plugin or c.key ~= "plugin" then
-      local inst = about.installed_entry(installed, c.key)
-      local stable_latest = stable_info(c)
-      local beta_latest = about.fetch_beta_info(c, http_mod)
-      local beta_available = beta_latest ~= nil
-      if beta_available then any_beta_available = true end
-      local channel = channels[c.key] == "beta" and beta_available and "beta" or "stable"
-      local latest = channel == "beta" and beta_latest or stable_latest
-      local stable_state = about.compare_state(inst, stable_latest)
-      local beta_state = beta_available
-        and about.compare_state(inst, beta_latest) or stable_state
-      out[#out + 1] = {
-        key = c.key,
-        name = c.name,
-        channel = channel,
-        betaAvailable = beta_available,
-        channelStates = {
-          stable = stable_state,
-          beta = beta_state,
-        },
-        installed = inst.tag or "",
-        latest = (latest and latest.tag) or "",
-        installedBuild = about.fmt_date(inst.asset_at),
-        latestBuild = about.fmt_date(latest and latest.asset_at),
-        installedAsset = about.fmt_asset(inst.id),
-        latestAsset = about.fmt_asset(latest and latest.id),
-        state = channel == "beta" and beta_state or stable_state,
-      }
+      components_list[#components_list + 1] = c
     end
+  end
+  if include_cloudredirect then
+    components_list[#components_list + 1] = about.CLOUDREDIRECT_COMPONENT
+  end
+
+  local out = {}
+  local any_beta_available = false
+  for _, c in ipairs(components_list) do
+    local inst = about.installed_entry(installed, c.key)
+    local stable_latest = stable_info(c)
+    local beta_latest = about.fetch_beta_info(c, http_mod)
+    local beta_available = beta_latest ~= nil
+    if beta_available then any_beta_available = true end
+    local channel = channels[c.key] == "beta" and beta_available and "beta" or "stable"
+    local latest = channel == "beta" and beta_latest or stable_latest
+    local stable_state = about.compare_state(inst, stable_latest)
+    local beta_state = beta_available
+      and about.compare_state(inst, beta_latest) or stable_state
+    out[#out + 1] = {
+      key = c.key,
+      name = c.name,
+      channel = channel,
+      betaAvailable = beta_available,
+      channelStates = {
+        stable = stable_state,
+        beta = beta_state,
+      },
+      installed = inst.tag or "",
+      latest = (latest and latest.tag) or "",
+      installedBuild = about.fmt_date(inst.asset_at),
+      latestBuild = about.fmt_date(latest and latest.asset_at),
+      installedAsset = about.fmt_asset(inst.id),
+      latestAsset = about.fmt_asset(latest and latest.id),
+      state = channel == "beta" and beta_state or stable_state,
+    }
   end
   return {
     success = true,
@@ -467,6 +547,12 @@ function about.new_update_probe(opts)
     tasks = {},
   }
   local include_plugin = opts.include_plugin ~= false
+  local include_cloudredirect
+  if opts.include_cloudredirect ~= nil then
+    include_cloudredirect = opts.include_cloudredirect == true
+  else
+    include_cloudredirect = type(probe.installed) == "table" and probe.installed.cloudredirect ~= nil
+  end
   local request_opts = {
     timeout = 6,
     max_bytes = 2 * 1024 * 1024,
@@ -477,15 +563,24 @@ function about.new_update_probe(opts)
     return { handle = ok and handle or nil, done = not (ok and handle) }
   end
   probe.mirror = start(about.MIRROR_MANIFEST_URL)
+  local probe_components = {}
   for _, component in ipairs(about.COMPONENTS) do
     if include_plugin or component.key ~= "plugin" then
-      probe.tasks[#probe.tasks + 1] = {
-        component = component,
-        stable = start(about.api_url(component.repo)),
-        beta = probe.channels[component.key] == "beta"
-          and start(about.beta_api_url(component)) or { done = true },
-      }
+      probe_components[#probe_components + 1] = component
     end
+  end
+  if include_cloudredirect then
+    probe_components[#probe_components + 1] = about.CLOUDREDIRECT_COMPONENT
+  end
+  for _, component in ipairs(probe_components) do
+    probe.tasks[#probe.tasks + 1] = {
+      component = component,
+      stable = start(about.api_url(component.repo)),
+      stable_contents = component.stable_path
+        and start(about.stable_contents_api_url(component)) or { done = true },
+      beta = component.beta_path and probe.channels[component.key] == "beta"
+        and start(about.beta_api_url(component)) or { done = true },
+    }
   end
   return probe
 end
@@ -511,8 +606,13 @@ function about.poll_update_probe(probe)
   if not probe.mirror.done then pending = true end
   for _, task in ipairs(probe.tasks) do
     poll_update_slot(probe.http, task.stable)
+    if task.stable_contents then poll_update_slot(probe.http, task.stable_contents) end
     poll_update_slot(probe.http, task.beta)
-    if not task.stable.done or not task.beta.done then pending = true end
+    if not task.stable.done
+        or (task.stable_contents and not task.stable_contents.done)
+        or not task.beta.done then
+      pending = true
+    end
   end
   if pending then return { success = true, pending = true, available = false } end
 
@@ -525,7 +625,12 @@ function about.poll_update_probe(probe)
     local beta_response = task.beta.response
     local stable_latest = stable_response and stable_response.status == 200
       and about.parse_latest_info(stable_response.body, task.component.asset_pat) or nil
-    if not stable_latest or stable_latest.id == nil then
+    if task.component.stable_path and (not stable_latest or stable_latest.id == nil) then
+      local cr = task.stable_contents and task.stable_contents.response
+      local cinfo = cr and cr.status == 200 and about.parse_contents_info(cr.body) or nil
+      stable_latest = merge_contents_info(stable_latest, cinfo)
+    end
+    if (not stable_latest or stable_latest.id == nil) and task.component.mirror_key then
       stable_latest = about.mirror_info(mirror_manifest,
         task.component.mirror_key or task.component.key) or stable_latest
     end
@@ -1186,6 +1291,7 @@ function about.register(registry, opts)
     end
     local data = about.get_versions({
       include_plugin = not no_plugin,
+      include_cloudredirect = opts.include_cloudredirect,
       versions_path = opts.versions_path,
       channels_path = channel_path,
       read_file = opts.read_file,
@@ -1209,6 +1315,7 @@ function about.register(registry, opts)
     if not update_probe then
       update_probe = about.new_update_probe({
         include_plugin = not no_plugin,
+        include_cloudredirect = opts.include_cloudredirect,
         versions_path = opts.versions_path,
         channels_path = channel_path,
         read_file = opts.read_file,
